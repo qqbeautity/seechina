@@ -1,0 +1,21 @@
+# 依赖和本地预览
+node_modules/
+/.preview/
+
+# 本地环境变量和密钥
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# 构建产物和日志
+dist/
+build/
+*.log
+
+# 编辑器和系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
