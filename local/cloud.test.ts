@@ -280,6 +280,7 @@ test("local migration runner upgrades older stores and is idempotent", async () 
   ).toEqual([
     "20261216171000_seechina_core.sql",
     "20261216200000_public_access.sql",
+    "20261217031500_admin_read_access.sql",
   ]);
   expect(
     (await db.query("SELECT 1 FROM pg_roles WHERE rolname='seechina_public'"))

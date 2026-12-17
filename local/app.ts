@@ -4,6 +4,11 @@ import { PGlite } from "@electric-sql/pglite";
 import { z } from "zod";
 import { canReadApplications } from "../cloudbase/functions/applications.js";
 import {
+  getApplication,
+  listApplications,
+  type Identity,
+} from "../cloudbase/functions/admin.js";
+import {
   listVideos,
   recordEvents,
   submitApplication,
@@ -22,6 +27,12 @@ export const dates = {
 };
 export const windowSQL = `>= $1::date::timestamp AT TIME ZONE 'Asia/Shanghai'`;
 const status = z.enum(["pending", "contacted", "archived"]);
+// Simulates server-side session verification; never deploy.
+function localIdentity(user: unknown): Identity {
+  if (typeof user !== "string") return { kind: "anonymous" };
+  if (user === "expired") return { kind: "expired" };
+  return { kind: "user", userId: user, expiresAtMs: Date.now() + 60000 };
+}
 export async function createApp(path?: string) {
   const db = new PGlite(path);
   await migrate(db);
@@ -50,6 +61,12 @@ ON CONFLICT DO NOTHING`);
     )
       return res.code(403).send();
     if (!req.routeOptions.url?.startsWith("/api/admin/")) return;
+    // Shared with the cloud function, which authorizes these itself.
+    if (
+      req.method === "GET" &&
+      req.routeOptions.url.startsWith("/api/admin/applications")
+    )
+      return;
     const user = req.headers["x-local-user"];
     if (typeof user !== "string" || user === "expired")
       return res.code(401).send();
@@ -91,26 +108,16 @@ ON CONFLICT DO NOTHING`);
     const result = await listVideos(db, req.query);
     return res.code(result.status).send(result.body);
   });
-  app.get("/api/admin/applications", async (req) => {
-    const q = z
-      .strictObject({ ...paging, ...dates, status: status.optional() })
-      .parse(req.query);
-    return (
-      await db.query(
-        `SELECT id,status,submitted_at,form->>'name' AS name,'***@'||split_part(form->>'email','@',2) AS email FROM applications WHERE submitted_at ${windowSQL} AND submitted_at < $2::date::timestamp AT TIME ZONE 'Asia/Shanghai' AND ($3::text IS NULL OR status=$3) ORDER BY submitted_at DESC,id LIMIT $4 OFFSET $5`,
-        [q.from, q.until, q.status ?? null, q.size, (q.page - 1) * q.size],
-      )
-    ).rows;
+  app.get("/api/admin/applications", async (req, res) => {
+    const identity = localIdentity(req.headers["x-local-user"]);
+    const result = await listApplications(db, identity, req.query);
+    return res.code(result.status).send(result.body);
   });
   app.get("/api/admin/applications/:id", async (req, res) => {
-    const { id } = z.object({ id: z.uuid() }).parse(req.params);
-    const row = (
-      await db.query(
-        "SELECT id,status,submitted_at,form FROM applications WHERE id=$1",
-        [id],
-      )
-    ).rows[0];
-    return row ?? res.code(404).send();
+    const identity = localIdentity(req.headers["x-local-user"]);
+    const { id } = req.params as { id: string };
+    const result = await getApplication(db, identity, id);
+    return res.code(result.status).send(result.body);
   });
   app.patch("/api/admin/applications/:id", async (req, res) => {
     const { id } = z.object({ id: z.uuid() }).parse(req.params);
