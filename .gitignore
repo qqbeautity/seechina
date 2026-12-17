@@ -19,3 +19,7 @@ build/
 .idea/
 .DS_Store
 Thumbs.db
+dist-server/
+test-results/
+playwright-report/
+.seechina-local/

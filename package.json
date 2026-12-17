@@ -1,0 +1,42 @@
+{
+  "name": "seechina",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --mode demo --port 3000 --strictPort",
+    "build": "npm run typecheck && vite build --mode demo && tsc -p tsconfig.server.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src cloudbase tests local",
+    "local": "tsx local/start.ts",
+    "dev:apply": "vite --mode integration --host 127.0.0.1 --port 3200 --strictPort",
+    "test": "vitest run src local",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-router-dom": "^7.18.7",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@electric-sql/pglite": "^0.6.3",
+    "@fastify/rate-limit": "^11.3.0",
+    "@playwright/test": "^1.66.0",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "eslint": "^10.17.0",
+    "fastify": "^5.12.10",
+    "prettier": "^3.10.3",
+    "tailwindcss": "^4.3.5",
+    "tsx": "^4.23.16",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.76.0",
+    "vite": "^8.4.4",
+    "vitest": "^5.1.2"
+  }
+}

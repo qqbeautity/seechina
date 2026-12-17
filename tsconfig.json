@@ -1,0 +1,7 @@
+{
+  "compilerOptions": {
+    "target":"ES2022","module":"NodeNext","strict":true,"jsx":"react-jsx",
+    "skipLibCheck":true,"types":["node","vite/client"]
+  },
+  "include":["src","cloudbase","local","tests","*.ts"]
+}
