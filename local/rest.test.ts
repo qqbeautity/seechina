@@ -4,7 +4,7 @@ import {
   restAdminStore,
   restStore,
 } from "../cloudbase/functions/rest.js";
-import { recordEvents } from "../cloudbase/functions/public.js";
+import { listVideos, recordEvents } from "../cloudbase/functions/public.js";
 import { application } from "../src/application.js";
 import { sample } from "../src/sample.js";
 
@@ -284,4 +284,81 @@ test("uploads never overwrite and previews are short-lived signed links", async 
     status: 413,
     code: undefined,
   });
+});
+
+test("visitors get one batch of short-lived links for published files", async () => {
+  const { f, sent } = gateway({
+    status: 200,
+    body: [
+      { path: "a.mp4", signedURL: "/object/sign/media/a.mp4?token=t" },
+      { path: "b.png", fullSignedURL: "https://cdn.example/b.png?t=1" },
+      {
+        path: "c.png",
+        signedURL: "/v1/storages/object/sign/media/c.png?token=t",
+        error: null,
+      },
+      { path: "gone.vtt", error: "Object not found" },
+    ],
+  });
+  const store = restStore("env-test", "key", f);
+  expect(
+    await store.mediaLinks(["a.mp4", "b.png", "c.png", "gone.vtt"]),
+  ).toEqual({
+    "a.mp4": storage + "object/sign/media/a.mp4?token=t",
+    "b.png": "https://cdn.example/b.png?t=1",
+    "c.png": storage + "object/sign/media/c.png?token=t",
+  });
+  expect(sent).toEqual([
+    {
+      url: storage + "object/sign/media",
+      method: "POST",
+      headers: expect.objectContaining({ Authorization: "Bearer key" }),
+      body: {
+        expiresIn: 3600,
+        paths: ["a.mp4", "b.png", "c.png", "gone.vtt"],
+      },
+    },
+  ]);
+  expect(await store.mediaLinks([])).toEqual({});
+  expect(sent).toHaveLength(1);
+});
+
+test("the public video list signs only the files of the rows it returns", async () => {
+  const asked: string[][] = [];
+  const store = {
+    publishedVideos: async () => [
+      {
+        id: "1",
+        media_path: "a.mp4",
+        cover_path: "a.png",
+        subtitle_path: null,
+      },
+      {
+        id: "2",
+        media_path: "b.mp4",
+        cover_path: "b.png",
+        subtitle_path: "b.vtt",
+      },
+    ],
+    mediaLinks: async (names: string[]) => {
+      asked.push(names);
+      return { "a.mp4": "https://x/a.mp4", "b.vtt": "https://x/b.vtt" };
+    },
+  } as unknown as Parameters<typeof listVideos>[0];
+  const reply = await listVideos(store, {});
+  expect(asked).toEqual([["a.mp4", "a.png", "b.mp4", "b.png", "b.vtt"]]);
+  expect(reply.body).toEqual([
+    expect.objectContaining({
+      id: "1",
+      media_url: "https://x/a.mp4",
+      cover_url: null,
+      subtitle_url: null,
+    }),
+    expect.objectContaining({
+      id: "2",
+      media_url: null,
+      cover_url: null,
+      subtitle_url: "https://x/b.vtt",
+    }),
+  ]);
 });

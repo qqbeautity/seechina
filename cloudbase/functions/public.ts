@@ -94,8 +94,23 @@ export async function listVideos(store: Store, query: unknown): Promise<Reply> {
   const parsed = paging.safeParse(query);
   if (!parsed.success) return invalid(parsed.error);
   const { page, size } = parsed.data;
+  const rows = await store.publishedVideos(size, (page - 1) * size);
+  const files = ["media", "cover", "subtitle"] as const;
+  const names = rows.flatMap((r) =>
+    files.flatMap((f) => {
+      const name = r[`${f}_path`];
+      return typeof name === "string" ? [name] : [];
+    }),
+  );
+  // Only files of the published rows above are signed.
+  const links = await store.mediaLinks(names);
   return {
     status: 200,
-    body: await store.publishedVideos(size, (page - 1) * size),
+    body: rows.map((r) => ({
+      ...r,
+      ...Object.fromEntries(
+        files.map((f) => [`${f}_url`, links[String(r[`${f}_path`])] ?? null]),
+      ),
+    })),
   };
 }

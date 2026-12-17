@@ -108,7 +108,7 @@ function Player({
         playsInline
         autoPlay
         preload="none"
-        src={mediaUrl(story.media_path)}
+        src={story.media_url ?? mediaUrl(story.media_path)}
         onError={() => setFailed(true)}
       >
         {story.subtitle_path && (
@@ -116,7 +116,7 @@ function Player({
             kind="captions"
             srcLang="en"
             label="English"
-            src={mediaUrl(story.subtitle_path)}
+            src={story.subtitle_url ?? mediaUrl(story.subtitle_path)}
             default
           />
         )}
@@ -189,7 +189,7 @@ function Card({
         width={640}
         height={360}
         alt=""
-        src={mediaUrl(story.cover_path)}
+        src={story.cover_url ?? mediaUrl(story.cover_path)}
       />
       {text.play(story.title, story.author)}
       {views}

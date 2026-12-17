@@ -101,3 +101,35 @@ test("stories failure keeps Join Us available and can retry", async ({
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByText("Watch More")).toHaveCount(0);
 });
+test("signed links from the video list are preferred for playback", async ({
+  page,
+}) => {
+  const requested: string[] = [];
+  await page.route("**/api/videos?*", (route) =>
+    route.fulfill({
+      json: [
+        {
+          title: "Signed",
+          author: "Demo",
+          id: crypto.randomUUID(),
+          media_path: "aaaa.mp4",
+          cover_path: "bbbb.png",
+          media_url: "https://media.example/aaaa.mp4?token=t",
+          cover_url: "https://media.example/bbbb.png?token=t",
+        },
+      ],
+    }),
+  );
+  await page.route("https://media.example/**", (route) => {
+    requested.push(route.request().url());
+    return route.abort();
+  });
+  await page.goto("/stories");
+  const card = page.getByText("Play Signed", { exact: false });
+  await expect(card).toBeVisible();
+  await card.click();
+  await expect
+    .poll(() => requested)
+    .toContain("https://media.example/aaaa.mp4?token=t");
+  expect(requested).toContain("https://media.example/bbbb.png?token=t");
+});

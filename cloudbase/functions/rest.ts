@@ -67,6 +67,15 @@ function gateway(envId: string, token: string, f: typeof fetch): Call {
   };
 }
 
+// Relative signed links start at the host (/v1/storages/...) or, in older
+// responses, at the storage API root.
+function fullUrl(envId: string, url: string) {
+  if (/^https:\/\//.test(url)) return url;
+  if (url.startsWith("/v1/")) return origin(envId) + url;
+  return `${origin(envId)}/v1/storages${url.startsWith("/") ? "" : "/"}${url}`;
+}
+type Signed = { path?: string; fullSignedURL?: string; signedURL?: string };
+
 const query = (...pairs: [string, string][]) =>
   new URLSearchParams(pairs).toString();
 
@@ -131,6 +140,27 @@ export function restStore(
           ["offset", String(offset)],
         )}`,
       )) as Row[];
+    },
+    async mediaLinks(names) {
+      if (!names.length) return {};
+      const signed = (await send(
+        f,
+        `${origin(envId)}/v1/storages/object/sign/${mediaBucket}`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ expiresIn: 3600, paths: names }),
+        },
+      )) as Signed[];
+      return Object.fromEntries(
+        signed.flatMap((s) => {
+          const url = s.fullSignedURL ?? s.signedURL;
+          return s.path && url ? [[s.path, fullUrl(envId, url)]] : [];
+        }),
+      );
     },
   };
 }
@@ -244,7 +274,7 @@ export function restAdminStore(
       });
     },
     async previewUrl(name) {
-      let signed: { fullSignedURL?: string; signedURL?: string } | undefined;
+      let signed: Signed | undefined;
       try {
         signed = (await send(f, `${storage}/object/sign/${object(name)}`, {
           method: "POST",
@@ -260,10 +290,7 @@ export function restAdminStore(
         throw err;
       }
       const url = signed?.fullSignedURL ?? signed?.signedURL;
-      if (!url) return undefined;
-      return /^https:\/\//.test(url)
-        ? url
-        : `${storage}${url.startsWith("/") ? "" : "/"}${url}`;
+      return url ? fullUrl(envId, url) : undefined;
     },
   };
 }

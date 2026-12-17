@@ -85,6 +85,10 @@ export type Story = {
   media_path: string;
   cover_path: string;
   subtitle_path?: string | null;
+  // Short-lived signed links from the cloud function; preferred over the paths.
+  media_url?: string | null;
+  cover_url?: string | null;
+  subtitle_url?: string | null;
   view_count?: number | null;
   view_source?: string | null;
 };

@@ -110,6 +110,12 @@ ON CONFLICT (event_id) DO NOTHING RETURNING event_id`,
         )
       ).rows;
     },
+    // The local server streams media itself, without expiring links.
+    async mediaLinks(names) {
+      return Object.fromEntries(
+        names.map((n) => [n, `/api/videos/media/${encodeURIComponent(n)}`]),
+      );
+    },
   };
 }
 

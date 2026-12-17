@@ -50,6 +50,9 @@ export type Store = {
   // Returns how many events were inserted; known event ids are skipped.
   saveEvents(rows: Row[]): Promise<number>;
   publishedVideos(limit: number, offset: number): Promise<Row[]>;
+  // Short-lived links to media objects, keyed by object name. Objects that
+  // cannot be signed are left out.
+  mediaLinks(names: string[]): Promise<Record<string, string>>;
 };
 
 // Bound to one operator's own credential, so the database applies its RLS.

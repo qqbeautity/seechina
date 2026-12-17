@@ -176,6 +176,9 @@ VALUES('Draft','A','m0','c0','draft',NULL,NULL,0),('Live','B','m1','c1','publish
         title: "Live",
         view_count: 1234,
         view_source: "YouTube",
+        media_url: "/api/videos/media/m1",
+        cover_url: "/api/videos/media/c1",
+        subtitle_url: null,
       }),
     ]);
     expect(list.json).not.toEqual([
@@ -221,7 +224,12 @@ test("unexpected failures return a reference without logging personal data", asy
   };
   const log: Record<string, unknown>[] = [];
   const { call, close } = await serve(
-    { saveApplication: fail, saveEvents: fail, publishedVideos: fail },
+    {
+      saveApplication: fail,
+      saveEvents: fail,
+      publishedVideos: fail,
+      mediaLinks: fail,
+    },
     log,
   );
   try {
@@ -328,6 +336,7 @@ test("local migration runner upgrades older stores and is idempotent", async () 
     "20261217060000_gateway_access.sql",
     "20261217090000_application_follow_up.sql",
     "20261217120000_video_management.sql",
+    "20261217140000_private_media.sql",
   ]);
   expect(
     (await db.query("SELECT 1 FROM pg_namespace WHERE nspname='seechina'"))
