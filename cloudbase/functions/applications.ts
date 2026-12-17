@@ -33,3 +33,11 @@ export function canReadApplications(
     staff.roles.includes("applications.read")
   );
 }
+
+export function canManageApplications(
+  staff: null | { expiresAtMs: number; enabled: boolean; roles: string[] },
+) {
+  return (
+    canReadApplications(staff) && staff!.roles.includes("applications.manage")
+  );
+}

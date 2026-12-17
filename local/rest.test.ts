@@ -183,3 +183,37 @@ test("admin reads use the operator's own token and Shanghai boundaries", async (
   expect(list.get("status")).toBe("eq.pending");
   expect(list.get("order")).toBe("submitted_at.desc,id.asc");
 });
+
+test("status changes patch only the status, guarded by the last seen value", async () => {
+  const id = crypto.randomUUID();
+  const { f, sent } = gateway(
+    { status: 200, body: [{ id }] },
+    { status: 200, body: [] },
+  );
+  const store = restAdminStore("env-test", "operator-token", f);
+  expect(await store.setStatus(id, "contacted", "pending")).toBe(true);
+  expect(await store.setStatus(id, "archived")).toBe(false);
+  expect(sent[0]).toMatchObject({
+    method: "PATCH",
+    headers: {
+      Authorization: "Bearer operator-token",
+      Prefer: "return=representation",
+    },
+    body: { status: "contacted" },
+  });
+  const guarded = new URL(sent[0].url).searchParams;
+  expect(guarded.get("id")).toBe(`eq.${id}`);
+  expect(guarded.get("status")).toBe("eq.pending");
+  expect(new URL(sent[1].url).searchParams.has("status")).toBe(false);
+});
+
+test("history reads only application status changes, newest first", async () => {
+  const id = crypto.randomUUID();
+  const { f, sent } = gateway({ status: 200, body: [] });
+  await restAdminStore("env-test", "operator-token", f).history(id);
+  const url = new URL(sent[0].url);
+  expect(url.pathname).toBe("/v1/rdb/rest/audit_logs");
+  expect(url.searchParams.get("target_id")).toBe(`eq.${id}`);
+  expect(url.searchParams.get("action")).toBe("like.application.*");
+  expect(url.searchParams.get("order")).toBe("occurred_at.desc,id.desc");
+});

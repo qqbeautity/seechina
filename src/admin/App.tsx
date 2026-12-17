@@ -120,7 +120,9 @@ function Console({ auth, api }: { auth: Auth; api: OperatorApi }) {
             />
             <Route
               path="/admin/applications/:id"
-              element={<Detail api={api} onExpired={expired} />}
+              element={
+                <Detail api={api} userId={session.userId} onExpired={expired} />
+              }
             />
             <Route
               path="*"
@@ -460,19 +462,104 @@ const detail = z.object({
     ),
     works: z.array(z.string()),
   }),
+  history: z
+    .array(
+      z.object({
+        actor_id: z.string(),
+        action: z.string(),
+        occurred_at: z.unknown(),
+      }),
+    )
+    .default([]),
+  can_manage: z.boolean().default(false),
 });
 
-function Detail({
+function StatusForm({
   api,
+  id,
+  current,
+  onChanged,
   onExpired,
 }: {
   api: OperatorApi;
+  id: string;
+  current: string;
+  onChanged: (notice: string) => void;
+  onExpired: () => void;
+}) {
+  const [next, setNext] = useState(current);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function save(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setBusy(true);
+    setError("");
+    const reply = await api.setStatus(id, next, current).catch(() => undefined);
+    setBusy(false);
+    if (reply?.status === 200)
+      return onChanged(`已把状态改为「${status(next)}」`);
+    if (reply?.status === 401) return onExpired();
+    if (reply?.status === 409)
+      return onChanged(
+        `这条报名刚被其他人改成了「${status((reply.body as { status?: unknown }).status)}」，已为你刷新，请确认后再操作。`,
+      );
+    setError(
+      reply?.status === 403
+        ? "这个账号没有修改报名状态的权限。"
+        : reply?.status === 404
+          ? "找不到这条报名。"
+          : "保存失败，请稍后重试。",
+    );
+  }
+  return (
+    <form
+      onSubmit={save}
+      className="flex flex-wrap items-end gap-3 rounded border border-slate-200 bg-white p-4 text-sm"
+    >
+      <label className="space-y-1">
+        <span className="block">修改状态</span>
+        <select
+          value={next}
+          onChange={(e) => setNext(e.target.value)}
+          className="rounded border border-slate-300 p-1"
+        >
+          {Object.entries(statuses).map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+      </label>
+      <button
+        type="submit"
+        disabled={busy || next === current}
+        className="rounded bg-blue-800 px-4 py-1 text-white disabled:opacity-40"
+      >
+        {busy ? "保存中…" : "保存"}
+      </button>
+      {error && (
+        <p role="alert" className="w-full text-red-700">
+          {error}
+        </p>
+      )}
+    </form>
+  );
+}
+
+function Detail({
+  api,
+  userId,
+  onExpired,
+}: {
+  api: OperatorApi;
+  userId: string;
   onExpired: () => void;
 }) {
   const { id = "" } = useParams();
   const location = useLocation();
   const back = (location.state as { back?: unknown } | null)?.back;
   const { loaded, retry } = useReply(id, () => api.get(id));
+  const [notice, setNotice] = useState<{ id: string; text: string }>();
   return (
     <section className="space-y-4">
       <Link
@@ -481,6 +568,14 @@ function Detail({
       >
         ← 返回报名列表
       </Link>
+      {notice?.id === id && (
+        <p
+          aria-live="polite"
+          className="rounded bg-green-50 p-3 text-green-900"
+        >
+          {notice.text}
+        </p>
+      )}
       <Outcome
         loaded={loaded}
         retry={retry}
@@ -498,59 +593,91 @@ function Detail({
                 这条报名的内容格式异常，请联系开发人员。
               </p>
             );
-          const { form } = parsed.data;
+          const { form, history } = parsed.data;
           return (
-            <article className="space-y-4 rounded border border-slate-200 bg-white p-6">
-              <h1 className="text-xl font-bold">{form.name}</h1>
-              <dl className="grid grid-cols-[8rem_1fr] gap-x-4 gap-y-2 text-sm">
-                <dt className="text-slate-500">提交时间</dt>
-                <dd>{when(parsed.data.submitted_at)}</dd>
-                <dt className="text-slate-500">状态</dt>
-                <dd>{status(parsed.data.status)}</dd>
-                <dt className="text-slate-500">邮箱</dt>
-                <dd>{form.email}</dd>
-                <dt className="text-slate-500">国家/地区</dt>
-                <dd>{form.country}</dd>
-                <dt className="text-slate-500">内容类别</dt>
-                <dd>{form.category}</dd>
-                <dt className="text-slate-500">社媒账号</dt>
-                <dd>
-                  <ul className="space-y-1">
-                    {form.accounts.map((a, i) => (
+            <>
+              <article className="space-y-4 rounded border border-slate-200 bg-white p-6">
+                <h1 className="text-xl font-bold">{form.name}</h1>
+                <dl className="grid grid-cols-[8rem_1fr] gap-x-4 gap-y-2 text-sm">
+                  <dt className="text-slate-500">提交时间</dt>
+                  <dd>{when(parsed.data.submitted_at)}</dd>
+                  <dt className="text-slate-500">状态</dt>
+                  <dd>{status(parsed.data.status)}</dd>
+                  <dt className="text-slate-500">邮箱</dt>
+                  <dd>{form.email}</dd>
+                  <dt className="text-slate-500">国家/地区</dt>
+                  <dd>{form.country}</dd>
+                  <dt className="text-slate-500">内容类别</dt>
+                  <dd>{form.category}</dd>
+                  <dt className="text-slate-500">社媒账号</dt>
+                  <dd>
+                    <ul className="space-y-1">
+                      {form.accounts.map((a, i) => (
+                        <li key={i}>
+                          {a.platform} · {a.account} · 粉丝{" "}
+                          {a.followers.toLocaleString("zh-CN")}
+                        </li>
+                      ))}
+                    </ul>
+                  </dd>
+                  <dt className="text-slate-500">作品链接</dt>
+                  <dd>
+                    <ul className="space-y-1 break-all">
+                      {form.works.map((url, i) => {
+                        const href = httpsLink(url);
+                        return (
+                          <li key={i}>
+                            {href ? (
+                              <a
+                                href={href}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                referrerPolicy="no-referrer"
+                                className="text-blue-800 underline"
+                              >
+                                {url}
+                              </a>
+                            ) : (
+                              url
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </dd>
+                </dl>
+              </article>
+              {parsed.data.can_manage && (
+                <StatusForm
+                  key={parsed.data.status}
+                  api={api}
+                  id={id}
+                  current={parsed.data.status}
+                  onExpired={onExpired}
+                  onChanged={(text) => {
+                    setNotice({ id, text });
+                    retry();
+                  }}
+                />
+              )}
+              <section className="space-y-2 rounded border border-slate-200 bg-white p-6 text-sm">
+                <h2 className="font-bold">跟进记录</h2>
+                {history.length === 0 ? (
+                  <p className="text-slate-500">还没有跟进记录</p>
+                ) : (
+                  <ol className="space-y-1">
+                    {history.map((h, i) => (
                       <li key={i}>
-                        {a.platform} · {a.account} · 粉丝{" "}
-                        {a.followers.toLocaleString("zh-CN")}
+                        {when(h.occurred_at)} ·{" "}
+                        {h.actor_id === userId ? "我" : `用户 ${h.actor_id}`}{" "}
+                        把状态改为「
+                        {status(h.action.replace(/^application\./, ""))}」
                       </li>
                     ))}
-                  </ul>
-                </dd>
-                <dt className="text-slate-500">作品链接</dt>
-                <dd>
-                  <ul className="space-y-1 break-all">
-                    {form.works.map((url, i) => {
-                      const href = httpsLink(url);
-                      return (
-                        <li key={i}>
-                          {href ? (
-                            <a
-                              href={href}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              referrerPolicy="no-referrer"
-                              className="text-blue-800 underline"
-                            >
-                              {url}
-                            </a>
-                          ) : (
-                            url
-                          )}
-                        </li>
-                      );
-                    })}
-                  </ul>
-                </dd>
-              </dl>
-            </article>
+                  </ol>
+                )}
+              </section>
+            </>
           );
         }}
       </Outcome>

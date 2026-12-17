@@ -1,8 +1,10 @@
 import {
   applicationColumns,
+  historyColumns,
   videoColumns,
   type AdminStore,
   type ApplicationRow,
+  type HistoryRow,
   type Row,
   type Store,
   type Stored,
@@ -131,6 +133,27 @@ ORDER BY submitted_at DESC,id LIMIT $4 OFFSET $5`,
           ),
         )
       ).rows[0];
+    },
+    async setStatus(id, to, from) {
+      const changed = await run((t) =>
+        t.query(
+          "UPDATE applications SET status=$1 WHERE id=$2 AND ($3::text IS NULL OR status=$3) RETURNING id",
+          [to, id, from ?? null],
+        ),
+      );
+      return changed.rows.length > 0;
+    },
+    async history(id) {
+      return (
+        await run((t) =>
+          t.query<HistoryRow>(
+            `SELECT ${historyColumns} FROM audit_logs
+WHERE target_id=$1 AND action LIKE 'application.%'
+ORDER BY occurred_at DESC,id DESC LIMIT 100`,
+            [id],
+          ),
+        )
+      ).rows;
     },
   };
 }

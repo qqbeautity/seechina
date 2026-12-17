@@ -1,8 +1,10 @@
 import {
   applicationColumns,
+  historyColumns,
   videoColumns,
   type AdminStore,
   type ApplicationRow,
+  type HistoryRow,
   type Row,
   type Store,
   type Stored,
@@ -157,6 +159,33 @@ export function restAdminStore(
           `applications?${query(["select", applicationColumns], ["id", `eq.${id}`])}`,
         )) as ApplicationRow[]
       )[0];
+    },
+    async setStatus(id, to, from) {
+      // RLS hides rows the operator may not change, so they come back empty.
+      const changed = (await call(
+        `applications?${query(
+          ["select", "id"],
+          ["id", `eq.${id}`],
+          ...(from ? [["status", `eq.${from}`] as [string, string]] : []),
+        )}`,
+        {
+          method: "PATCH",
+          body: { status: to },
+          prefer: "return=representation",
+        },
+      )) as unknown[];
+      return changed.length > 0;
+    },
+    async history(id) {
+      return (await call(
+        `audit_logs?${query(
+          ["select", historyColumns],
+          ["target_id", `eq.${id}`],
+          ["action", "like.application.*"],
+          ["order", "occurred_at.desc,id.desc"],
+          ["limit", "100"],
+        )}`,
+      )) as HistoryRow[];
     },
   };
 }

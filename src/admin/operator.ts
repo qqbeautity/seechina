@@ -1,6 +1,7 @@
 import {
   getApplication,
   listApplications,
+  updateApplicationStatus,
   type Identity,
 } from "../../cloudbase/functions/admin.js";
 import type { Reply } from "../../cloudbase/functions/reply.js";
@@ -19,6 +20,8 @@ export type ListQuery = {
 export type OperatorApi = {
   list(query: ListQuery): Promise<Reply>;
   get(id: string): Promise<Reply>;
+  // `from` is the status shown to the operator when they chose the change.
+  setStatus(id: string, status: string, from: string): Promise<Reply>;
 };
 
 // Calls the gateway with the operator's own token, so RLS decides what comes back.
@@ -46,5 +49,9 @@ export function operatorApi(
       run((connect, identity) => listApplications(connect, identity, query)),
     get: (id) =>
       run((connect, identity) => getApplication(connect, identity, id)),
+    setStatus: (id, status, from) =>
+      run((connect, identity) =>
+        updateApplicationStatus(connect, identity, id, { status, from }),
+      ),
   };
 }

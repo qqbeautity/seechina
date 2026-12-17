@@ -6,6 +6,7 @@ import { canReadApplications } from "../cloudbase/functions/applications.js";
 import {
   getApplication,
   listApplications,
+  updateApplicationStatus,
   type Identity,
 } from "../cloudbase/functions/admin.js";
 import {
@@ -27,7 +28,6 @@ export const dates = {
   until: z.iso.date().default("2100-01-01"),
 };
 export const windowSQL = `>= $1::date::timestamp AT TIME ZONE 'Asia/Shanghai'`;
-const status = z.enum(["pending", "contacted", "archived"]);
 // Simulates server-side session verification; never deploy.
 function localIdentity(user: unknown): Identity {
   if (typeof user !== "string") return { kind: "anonymous" };
@@ -65,7 +65,7 @@ ON CONFLICT DO NOTHING`);
     if (!req.routeOptions.url?.startsWith("/api/admin/")) return;
     // Shared with the cloud function, which authorizes these itself.
     if (
-      req.method === "GET" &&
+      ["GET", "PATCH"].includes(req.method) &&
       req.routeOptions.url.startsWith("/api/admin/applications")
     )
       return;
@@ -122,22 +122,15 @@ ON CONFLICT DO NOTHING`);
     return res.code(result.status).send(result.body);
   });
   app.patch("/api/admin/applications/:id", async (req, res) => {
-    const { id } = z.object({ id: z.uuid() }).parse(req.params);
-    const next = z.strictObject({ status }).parse(req.body).status;
-    return db.transaction(async (t) => {
-      const row = (
-        await t.query(
-          "UPDATE applications SET status=$1 WHERE id=$2 RETURNING id,status",
-          [next, id],
-        )
-      ).rows[0];
-      if (!row) return res.code(404).send();
-      await t.query(
-        "INSERT INTO audit_logs(actor_id,action,target_id) VALUES($1,$2,$3)",
-        [req.headers["x-local-user"], `application.${next}`, id],
-      );
-      return row;
-    });
+    const identity = localIdentity(req.headers["x-local-user"]);
+    const { id } = req.params as { id: string };
+    const result = await updateApplicationStatus(
+      operator,
+      identity,
+      id,
+      req.body,
+    );
+    return res.code(result.status).send(result.body);
   });
   videos(app, db);
   events(app, db);
