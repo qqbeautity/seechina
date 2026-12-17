@@ -1,6 +1,8 @@
 import {
   applicationColumns,
   historyColumns,
+  managedVideoColumns,
+  mediaBucket,
   videoColumns,
   type AdminStore,
   type ApplicationRow,
@@ -8,6 +10,7 @@ import {
   type Row,
   type Store,
   type Stored,
+  type VideoRow,
 } from "./store.js";
 
 // Carries the SQLSTATE when the gateway reports one, never the response text,
@@ -26,35 +29,41 @@ type Call = (
   init?: { method?: string; body?: unknown; prefer?: string },
 ) => Promise<unknown>;
 
+const origin = (envId: string) => `https://${envId}.api.tcloudbasegateway.com`;
+
+async function send(f: typeof fetch, url: string, init: RequestInit) {
+  const res = await f(url, init);
+  const text = await res.text();
+  let json: unknown;
+  try {
+    json = text ? JSON.parse(text) : undefined;
+  } catch {
+    json = undefined;
+  }
+  if (!res.ok) {
+    const raw = String((json as { code?: unknown } | undefined)?.code ?? "");
+    throw new GatewayError(
+      res.status,
+      /^(?:DATABASE_)?([0-9A-Z]{5})$/.exec(raw)?.[1],
+    );
+  }
+  return json;
+}
+
 function gateway(envId: string, token: string, f: typeof fetch): Call {
-  const base = `https://${envId}.api.tcloudbasegateway.com/v1/rdb/rest/`;
-  return async (path, { method = "GET", body, prefer } = {}) => {
+  const base = `${origin(envId)}/v1/rdb/rest/`;
+  return (path, { method = "GET", body, prefer } = {}) => {
     const headers: Record<string, string> = {
       Authorization: `Bearer ${token}`,
       Accept: "application/json",
     };
     if (body !== undefined) headers["Content-Type"] = "application/json";
     if (prefer) headers.Prefer = prefer;
-    const res = await f(base + path, {
+    return send(f, base + path, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
     });
-    const text = await res.text();
-    let json: unknown;
-    try {
-      json = text ? JSON.parse(text) : undefined;
-    } catch {
-      json = undefined;
-    }
-    if (!res.ok) {
-      const raw = String((json as { code?: unknown } | undefined)?.code ?? "");
-      throw new GatewayError(
-        res.status,
-        /(?:^|_)([0-9A-Z]{5})$/.exec(raw)?.[1],
-      );
-    }
-    return json;
   };
 }
 
@@ -133,6 +142,10 @@ export function restAdminStore(
   f: typeof fetch = fetch,
 ): AdminStore {
   const call = gateway(envId, accessToken, f);
+  const storage = `${origin(envId)}/v1/storages`;
+  const object = (name: string) => `${mediaBucket}/${encodeURIComponent(name)}`;
+  const video = (...filters: [string, string][]) =>
+    `videos?${query(["select", managedVideoColumns], ...filters, ["status", "neq.deleted"])}`;
   return {
     async ownRoles() {
       const rows = (await call(
@@ -176,16 +189,81 @@ export function restAdminStore(
       )) as unknown[];
       return changed.length > 0;
     },
-    async history(id) {
+    async history(kind, id) {
       return (await call(
         `audit_logs?${query(
           ["select", historyColumns],
           ["target_id", `eq.${id}`],
-          ["action", "like.application.*"],
+          ["action", `like.${kind}.*`],
           ["order", "occurred_at.desc,id.desc"],
           ["limit", "100"],
         )}`,
       )) as HistoryRow[];
+    },
+    async videos(limit, offset) {
+      return (await call(
+        video(
+          ["order", "sort_order.asc,id.asc"],
+          ["limit", String(limit)],
+          ["offset", String(offset)],
+        ),
+      )) as VideoRow[];
+    },
+    async video(id) {
+      return ((await call(video(["id", `eq.${id}`]))) as VideoRow[])[0];
+    },
+    async addVideo(fields) {
+      return (
+        (await call(`videos?${query(["select", managedVideoColumns])}`, {
+          method: "POST",
+          body: fields,
+          prefer: "return=representation",
+        })) as VideoRow[]
+      )[0];
+    },
+    async editVideo(id, version, changes) {
+      return (
+        (await call(video(["id", `eq.${id}`], ["version", `eq.${version}`]), {
+          method: "PATCH",
+          body: changes,
+          prefer: "return=representation",
+        })) as VideoRow[]
+      )[0];
+    },
+    async upload(name, file) {
+      const body = new FormData();
+      body.append("cacheControl", "60");
+      body.append("", file);
+      await send(f, `${storage}/object/${object(name)}`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "x-upsert": "false",
+        },
+        body,
+      });
+    },
+    async previewUrl(name) {
+      let signed: { fullSignedURL?: string; signedURL?: string } | undefined;
+      try {
+        signed = (await send(f, `${storage}/object/sign/${object(name)}`, {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ expiresIn: 3600 }),
+        })) as typeof signed;
+      } catch (err) {
+        if (err instanceof GatewayError && [400, 404].includes(err.status))
+          return undefined;
+        throw err;
+      }
+      const url = signed?.fullSignedURL ?? signed?.signedURL;
+      if (!url) return undefined;
+      return /^https:\/\//.test(url)
+        ? url
+        : `${storage}${url.startsWith("/") ? "" : "/"}${url}`;
     },
   };
 }

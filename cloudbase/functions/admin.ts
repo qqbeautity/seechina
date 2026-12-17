@@ -2,7 +2,12 @@ import { z } from "zod";
 import { canManageApplications, canReadApplications } from "./applications.js";
 import { invalid, paging, type Reply } from "./reply.js";
 import { GatewayError } from "./rest.js";
-import type { AdminStore, ApplicationRow } from "./store.js";
+import type {
+  AdminStore,
+  ApplicationRow,
+  VideoChanges,
+  VideoRow,
+} from "./store.js";
 
 // Never take this from request input. In the browser it mirrors the signed-in
 // session; the database still checks the store's own credential.
@@ -22,6 +27,66 @@ const listQuery = paging.extend({
 // `from` is the status the operator last saw; a mismatch means someone else
 // changed it first.
 const statusChange = z.strictObject({ status, from: status.optional() });
+const line = z.string().trim().min(1).max(200);
+const authorUrl = z.url().startsWith("https://").max(2000).nullable();
+const newVideo = z.strictObject({
+  title: line,
+  author: line,
+  author_url: authorUrl.default(null),
+  sort_order: z.int32().default(0),
+});
+// `version` is the one the operator last saw; a mismatch means someone else
+// changed the video first.
+const version = z.int().positive();
+const videoChange = z.strictObject({
+  version,
+  title: line.optional(),
+  author: line.optional(),
+  author_url: authorUrl.optional(),
+  sort_order: z.int32().optional(),
+  status: z.enum(["published", "offline", "deleted"]).optional(),
+});
+const fileKind = z.enum(["media", "cover", "subtitle"]);
+const fileChange = z.strictObject({ kind: fileKind, version });
+export const maxFileBytes = 200 * 1024 * 1024;
+const startsWith = (head: Uint8Array, bytes: number[], at = 0) =>
+  bytes.every((b, i) => head[at + i] === b);
+const ascii = (s: string) => [...s].map((c) => c.charCodeAt(0));
+// Checked against the file's first bytes, not its name or declared type.
+const fileTypes: Record<
+  z.infer<typeof fileKind>,
+  { mime: string; ext: string; matches: (head: Uint8Array) => boolean }[]
+> = {
+  media: [
+    {
+      mime: "video/mp4",
+      ext: "mp4",
+      matches: (h) => startsWith(h, ascii("ftyp"), 4),
+    },
+  ],
+  cover: [
+    {
+      mime: "image/jpeg",
+      ext: "jpg",
+      matches: (h) => startsWith(h, [0xff, 0xd8, 0xff]),
+    },
+    {
+      mime: "image/png",
+      ext: "png",
+      matches: (h) =>
+        startsWith(h, [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    },
+  ],
+  subtitle: [
+    {
+      mime: "text/vtt",
+      ext: "vtt",
+      matches: (h) =>
+        startsWith(h, ascii("WEBVTT")) ||
+        startsWith(h, [0xef, 0xbb, 0xbf, ...ascii("WEBVTT")]),
+    },
+  ],
+};
 // Shanghai has no daylight saving time.
 const shanghaiMidnight = (date: string) => `${date}T00:00:00+08:00`;
 
@@ -63,6 +128,14 @@ const masked = ({ id, status, submitted_at, form }: ApplicationRow) => ({
 });
 const badId: Reply = { status: 422, body: { fields: ["id"] } };
 const notFound: Reply = { status: 404, body: { error: "not_found" } };
+const canManageVideos = (staff: Staff) =>
+  staff.enabled &&
+  staff.expiresAtMs > Date.now() &&
+  staff.roles.includes("videos.manage");
+const conflict = ({ version, status }: VideoRow): Reply => ({
+  status: 409,
+  body: { error: "conflict", version, status },
+});
 
 export function listApplications(
   connect: (userId: string) => AdminStore,
@@ -102,7 +175,7 @@ export function getApplication(
         status: 200,
         body: {
           ...row,
-          history: await store.history(parsed.data),
+          history: await store.history("application", parsed.data),
           can_manage: canManageApplications(staff),
         },
       };
@@ -128,5 +201,135 @@ export function updateApplicationStatus(
     return current
       ? { status: 409, body: { error: "conflict", status: current.status } }
       : notFound;
+  });
+}
+
+// The database rejects a path that is not an uploaded file of the right type.
+async function saveVideo(
+  store: AdminStore,
+  id: string,
+  version: number,
+  changes: VideoChanges,
+): Promise<Reply> {
+  try {
+    const row = await store.editVideo(id, version, changes);
+    if (row) return { status: 200, body: row };
+  } catch (err) {
+    if ((err as { code?: unknown }).code === "42501")
+      return { status: 422, body: { error: "file_rejected" } };
+    throw err;
+  }
+  const current = await store.video(id);
+  return current ? conflict(current) : notFound;
+}
+
+export function listManagedVideos(
+  connect: (userId: string) => AdminStore,
+  identity: Identity,
+  query: unknown,
+): Promise<Reply> {
+  return asStaff(connect, identity, canManageVideos, async (store) => {
+    const parsed = paging.safeParse(query);
+    if (!parsed.success) return invalid(parsed.error);
+    const { page, size } = parsed.data;
+    return { status: 200, body: await store.videos(size, (page - 1) * size) };
+  });
+}
+
+export function getVideo(
+  connect: (userId: string) => AdminStore,
+  identity: Identity,
+  id: unknown,
+): Promise<Reply> {
+  return asStaff(connect, identity, canManageVideos, async (store) => {
+    const parsed = z.uuid().safeParse(id);
+    if (!parsed.success) return badId;
+    const row = await store.video(parsed.data);
+    if (!row) return notFound;
+    const preview = async (path: string | null) =>
+      path ? ((await store.previewUrl(path)) ?? null) : null;
+    const [media, cover, subtitle, history] = await Promise.all([
+      preview(row.media_path),
+      preview(row.cover_path),
+      preview(row.subtitle_path),
+      store.history("video", parsed.data),
+    ]);
+    return {
+      status: 200,
+      body: { ...row, previews: { media, cover, subtitle }, history },
+    };
+  });
+}
+
+export function createVideo(
+  connect: (userId: string) => AdminStore,
+  identity: Identity,
+  body: unknown,
+): Promise<Reply> {
+  return asStaff(connect, identity, canManageVideos, async (store) => {
+    const parsed = newVideo.safeParse(body);
+    if (!parsed.success) return invalid(parsed.error);
+    return { status: 201, body: await store.addVideo(parsed.data) };
+  });
+}
+
+export function updateVideo(
+  connect: (userId: string) => AdminStore,
+  identity: Identity,
+  id: unknown,
+  body: unknown,
+): Promise<Reply> {
+  return asStaff(connect, identity, canManageVideos, async (store) => {
+    const target = z.uuid().safeParse(id);
+    if (!target.success) return badId;
+    const parsed = videoChange.safeParse(body);
+    if (!parsed.success) return invalid(parsed.error);
+    const { version, ...changes } = parsed.data;
+    if (!Object.keys(changes).length)
+      return { status: 422, body: { fields: ["changes"] } };
+    const current = await store.video(target.data);
+    if (!current) return notFound;
+    if (current.version !== version) return conflict(current);
+    if (
+      changes.status === "published" &&
+      !(current.media_path && current.cover_path)
+    )
+      return { status: 422, body: { error: "missing_files" } };
+    return saveVideo(store, target.data, version, changes);
+  });
+}
+
+// Uploads under a fresh name, then points the video at it. If either step
+// fails the video keeps its current file.
+export function attachVideoFile(
+  connect: (userId: string) => AdminStore,
+  identity: Identity,
+  id: unknown,
+  input: unknown,
+  file: Blob,
+): Promise<Reply> {
+  return asStaff(connect, identity, canManageVideos, async (store) => {
+    const target = z.uuid().safeParse(id);
+    if (!target.success) return badId;
+    const parsed = fileChange.safeParse(input);
+    if (!parsed.success) return invalid(parsed.error);
+    const { kind, version } = parsed.data;
+    if (file.size === 0 || file.size > maxFileBytes)
+      return { status: 422, body: { error: "file_size" } };
+    const head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    const type = fileTypes[kind].find((t) => t.matches(head));
+    if (!type) return { status: 422, body: { error: "file_type" } };
+    const current = await store.video(target.data);
+    if (!current) return notFound;
+    if (current.version !== version) return conflict(current);
+    const name = `${crypto.randomUUID()}.${type.ext}`;
+    try {
+      await store.upload(name, new Blob([file], { type: type.mime }));
+    } catch (err) {
+      if (err instanceof GatewayError && err.status === 413)
+        return { status: 422, body: { error: "file_size" } };
+      throw err;
+    }
+    return saveVideo(store, target.data, version, { [`${kind}_path`]: name });
   });
 }

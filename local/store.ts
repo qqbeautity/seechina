@@ -1,6 +1,8 @@
 import {
   applicationColumns,
   historyColumns,
+  managedVideoColumns,
+  mediaBucket,
   videoColumns,
   type AdminStore,
   type ApplicationRow,
@@ -8,7 +10,20 @@ import {
   type Row,
   type Store,
   type Stored,
+  type VideoChanges,
+  type VideoRow,
 } from "../cloudbase/functions/store.js";
+
+const editable: (keyof VideoChanges)[] = [
+  "title",
+  "author",
+  "author_url",
+  "sort_order",
+  "media_path",
+  "cover_path",
+  "subtitle_path",
+  "status",
+];
 
 export type Sql = {
   query<T = Row>(
@@ -143,17 +158,85 @@ ORDER BY submitted_at DESC,id LIMIT $4 OFFSET $5`,
       );
       return changed.rows.length > 0;
     },
-    async history(id) {
+    async history(kind, id) {
       return (
         await run((t) =>
           t.query<HistoryRow>(
             `SELECT ${historyColumns} FROM audit_logs
-WHERE target_id=$1 AND action LIKE 'application.%'
+WHERE target_id=$1 AND action LIKE $2
 ORDER BY occurred_at DESC,id DESC LIMIT 100`,
-            [id],
+            [id, `${kind}.%`],
           ),
         )
       ).rows;
+    },
+    async videos(limit, offset) {
+      return (
+        await run((t) =>
+          t.query<VideoRow>(
+            `SELECT ${managedVideoColumns} FROM videos WHERE status<>'deleted'
+ORDER BY sort_order,id LIMIT $1 OFFSET $2`,
+            [limit, offset],
+          ),
+        )
+      ).rows;
+    },
+    async video(id) {
+      return (
+        await run((t) =>
+          t.query<VideoRow>(
+            `SELECT ${managedVideoColumns} FROM videos WHERE id=$1 AND status<>'deleted'`,
+            [id],
+          ),
+        )
+      ).rows[0];
+    },
+    async addVideo({ title, author, author_url, sort_order }) {
+      return (
+        await run((t) =>
+          t.query<VideoRow>(
+            `INSERT INTO videos(title,author,author_url,sort_order) VALUES($1,$2,$3,$4)
+RETURNING ${managedVideoColumns}`,
+            [title, author, author_url, sort_order],
+          ),
+        )
+      ).rows[0];
+    },
+    async editVideo(id, version, changes) {
+      const keys = editable.filter((k) => k in changes);
+      return (
+        await run((t) =>
+          t.query<VideoRow>(
+            `UPDATE videos SET ${keys.map((k, i) => `${k}=$${i + 3}`).join(",")}
+WHERE id=$1 AND version=$2 AND status<>'deleted' RETURNING ${managedVideoColumns}`,
+            [id, version, ...keys.map((k) => changes[k])],
+          ),
+        )
+      ).rows[0];
+    },
+    // Records the object as the storage API would; the bytes are not kept.
+    async upload(name, file) {
+      await run((t) =>
+        t.query(
+          "INSERT INTO storage.objects(bucket_id,name,owner_id,metadata) VALUES($1,$2,auth.uid(),$3)",
+          [
+            mediaBucket,
+            name,
+            JSON.stringify({ mimetype: file.type, size: file.size }),
+          ],
+        ),
+      );
+    },
+    async previewUrl(name) {
+      const found = await run((t) =>
+        t.query(
+          "SELECT 1 FROM storage.objects WHERE bucket_id=$1 AND name=$2",
+          [mediaBucket, name],
+        ),
+      );
+      return found.rows.length
+        ? `/local-media/${encodeURIComponent(name)}`
+        : undefined;
     },
   };
 }

@@ -1,7 +1,8 @@
-import { useEffect, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   BrowserRouter,
   Link,
+  NavLink,
   Navigate,
   Route,
   Routes,
@@ -10,9 +11,10 @@ import {
   useSearchParams,
 } from "react-router-dom";
 import { z } from "zod";
-import type { Reply } from "../../cloudbase/functions/reply.js";
 import { operatorApi, type ListQuery, type OperatorApi } from "./operator.js";
 import { adminEnvId, cloudAuth, type Auth, type SignIn } from "./session.js";
+import { httpsLink, Outcome, Pager, text, useReply, when } from "./shared.js";
+import { VideoDetail, VideoList } from "./Videos.js";
 
 const PAGE_SIZE = 20;
 const statuses: Record<string, string> = {
@@ -26,35 +28,13 @@ const signInErrors: Record<Exclude<SignIn, "ok">, string> = {
   network: "网络连接失败，请检查网络后重试",
   unavailable: "登录服务暂时不可用，请稍后再试",
 };
-const clock = new Intl.DateTimeFormat("zh-CN", {
-  timeZone: "Asia/Shanghai",
-  year: "numeric",
-  month: "2-digit",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  hourCycle: "h23",
-});
-const when = (value: unknown) => {
-  const d = new Date(String(value));
-  return Number.isNaN(d.getTime()) ? "—" : clock.format(d);
-};
 const status = (value: unknown) => statuses[String(value)] ?? String(value);
-const text = (value: unknown) =>
-  typeof value === "string" && value ? value : "—";
 // The form picks an inclusive end date; the API takes an exclusive one.
 function nextDay(date: string) {
   const d = new Date(`${date}T00:00:00Z`);
   if (Number.isNaN(d.getTime())) return date;
   d.setUTCDate(d.getUTCDate() + 1);
   return d.toISOString().slice(0, 10);
-}
-function httpsLink(value: string) {
-  try {
-    return new URL(value).protocol === "https:" ? value : undefined;
-  } catch {
-    return undefined;
-  }
 }
 
 export default function AdminApp() {
@@ -94,9 +74,25 @@ function Console({ auth, api }: { auth: Auth; api: OperatorApi }) {
       <div className="min-h-screen bg-slate-50 text-slate-900">
         <header className="border-b border-slate-200 bg-white">
           <div className="mx-auto flex max-w-5xl items-center justify-between gap-4 p-4">
-            <Link to="/admin/applications" className="text-lg font-bold">
-              SeeChina 运营后台
-            </Link>
+            <nav className="flex items-center gap-6">
+              <Link to="/admin/applications" className="text-lg font-bold">
+                SeeChina 运营后台
+              </Link>
+              {[
+                ["/admin/applications", "报名"],
+                ["/admin/videos", "视频"],
+              ].map(([to, label]) => (
+                <NavLink
+                  key={to}
+                  to={to}
+                  className={({ isActive }) =>
+                    isActive ? "font-bold text-blue-800" : "text-slate-600"
+                  }
+                >
+                  {label}
+                </NavLink>
+              ))}
+            </nav>
             <div className="flex items-center gap-4 text-sm">
               <span>当前账号：{session.username}</span>
               <button
@@ -122,6 +118,20 @@ function Console({ auth, api }: { auth: Auth; api: OperatorApi }) {
               path="/admin/applications/:id"
               element={
                 <Detail api={api} userId={session.userId} onExpired={expired} />
+              }
+            />
+            <Route
+              path="/admin/videos"
+              element={<VideoList api={api} onExpired={expired} />}
+            />
+            <Route
+              path="/admin/videos/:id"
+              element={
+                <VideoDetail
+                  api={api}
+                  userId={session.userId}
+                  onExpired={expired}
+                />
               }
             />
             <Route
@@ -199,75 +209,6 @@ function Login({
         </button>
       </form>
     </main>
-  );
-}
-
-type Loaded = { key: string; reply?: Reply; failed?: true };
-function useReply(key: string, load: () => Promise<Reply>) {
-  const [attempt, setAttempt] = useState(0);
-  const [loaded, setLoaded] = useState<Loaded>();
-  const id = `${attempt}:${key}`;
-  useEffect(() => {
-    let live = true;
-    load().then(
-      (reply) => live && setLoaded({ key: id, reply }),
-      () => live && setLoaded({ key: id, failed: true }),
-    );
-    return () => {
-      live = false;
-    };
-    // `key` must identify everything `load` reads.
-  }, [id]);
-  return {
-    loaded: loaded?.key === id ? loaded : undefined,
-    retry: () => setAttempt((a) => a + 1),
-  };
-}
-
-function Expired({ onExpired }: { onExpired: () => void }) {
-  useEffect(onExpired, [onExpired]);
-  return null;
-}
-
-function Outcome({
-  loaded,
-  retry,
-  onExpired,
-  messages,
-  children,
-}: {
-  loaded?: Loaded;
-  retry: () => void;
-  onExpired: () => void;
-  messages: Record<number, string>;
-  children: (body: unknown) => ReactNode;
-}) {
-  if (!loaded) return <p role="status">加载中…</p>;
-  const reply = loaded.reply;
-  if (reply?.status === 200) return children(reply.body);
-  if (reply?.status === 401) return <Expired onExpired={onExpired} />;
-  const message =
-    (reply && messages[reply.status]) ??
-    (reply?.status === 403
-      ? "这个账号还没有查看报名的权限，请联系管理员开通。"
-      : undefined);
-  if (message)
-    return (
-      <p role="alert" className="rounded bg-amber-50 p-4 text-amber-900">
-        {message}
-      </p>
-    );
-  return (
-    <div role="alert" className="space-y-3 rounded bg-red-50 p-4 text-red-800">
-      <p>加载失败，请稍后重试。</p>
-      <button
-        type="button"
-        className="rounded border border-red-300 px-3 py-1"
-        onClick={retry}
-      >
-        重试
-      </button>
-    </div>
   );
 }
 
@@ -369,7 +310,10 @@ function List({ api, onExpired }: { api: OperatorApi; onExpired: () => void }) {
         loaded={loaded}
         retry={retry}
         onExpired={onExpired}
-        messages={{ 422: "筛选条件不正确，请检查日期后重试。" }}
+        messages={{
+          403: "这个账号还没有查看报名的权限，请联系管理员开通。",
+          422: "筛选条件不正确，请检查日期后重试。",
+        }}
       >
         {(body) => {
           const rows = body as Summary[];
@@ -414,29 +358,11 @@ function List({ api, onExpired }: { api: OperatorApi; onExpired: () => void }) {
                   </tbody>
                 </table>
               )}
-              <nav className="flex items-center gap-4 text-sm">
-                <button
-                  type="button"
-                  disabled={current <= 1}
-                  className="rounded border border-slate-300 px-3 py-1 disabled:opacity-40"
-                  onClick={() =>
-                    go({ from, to, status: state, page: String(current - 1) })
-                  }
-                >
-                  上一页
-                </button>
-                <span>第 {current} 页</span>
-                <button
-                  type="button"
-                  disabled={rows.length < PAGE_SIZE}
-                  className="rounded border border-slate-300 px-3 py-1 disabled:opacity-40"
-                  onClick={() =>
-                    go({ from, to, status: state, page: String(current + 1) })
-                  }
-                >
-                  下一页
-                </button>
-              </nav>
+              <Pager
+                page={current}
+                full={rows.length === PAGE_SIZE}
+                go={(n) => go({ from, to, status: state, page: String(n) })}
+              />
             </>
           );
         }}
@@ -581,6 +507,7 @@ function Detail({
         retry={retry}
         onExpired={onExpired}
         messages={{
+          403: "这个账号还没有查看报名的权限，请联系管理员开通。",
           404: "找不到这条报名，可能链接有误。",
           422: "链接中的报名编号不正确。",
         }}

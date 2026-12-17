@@ -1,7 +1,12 @@
 import {
+  attachVideoFile,
+  createVideo,
   getApplication,
+  getVideo,
   listApplications,
+  listManagedVideos,
   updateApplicationStatus,
+  updateVideo,
   type Identity,
 } from "../../cloudbase/functions/admin.js";
 import type { Reply } from "../../cloudbase/functions/reply.js";
@@ -16,12 +21,24 @@ export type ListQuery = {
   page?: string;
   size?: number;
 };
+export type FileKind = "media" | "cover" | "subtitle";
 
 export type OperatorApi = {
   list(query: ListQuery): Promise<Reply>;
   get(id: string): Promise<Reply>;
   // `from` is the status shown to the operator when they chose the change.
   setStatus(id: string, status: string, from: string): Promise<Reply>;
+  videos(page: string, size: number): Promise<Reply>;
+  video(id: string): Promise<Reply>;
+  addVideo(fields: object): Promise<Reply>;
+  // `version` is the one shown to the operator when they made the change.
+  editVideo(id: string, version: number, changes: object): Promise<Reply>;
+  attachFile(
+    id: string,
+    version: number,
+    kind: FileKind,
+    file: Blob,
+  ): Promise<Reply>;
 };
 
 // Calls the gateway with the operator's own token, so RLS decides what comes back.
@@ -52,6 +69,21 @@ export function operatorApi(
     setStatus: (id, status, from) =>
       run((connect, identity) =>
         updateApplicationStatus(connect, identity, id, { status, from }),
+      ),
+    videos: (page, size) =>
+      run((connect, identity) =>
+        listManagedVideos(connect, identity, { page, size }),
+      ),
+    video: (id) => run((connect, identity) => getVideo(connect, identity, id)),
+    addVideo: (fields) =>
+      run((connect, identity) => createVideo(connect, identity, fields)),
+    editVideo: (id, version, changes) =>
+      run((connect, identity) =>
+        updateVideo(connect, identity, id, { ...changes, version }),
+      ),
+    attachFile: (id, version, kind, file) =>
+      run((connect, identity) =>
+        attachVideoFile(connect, identity, id, { kind, version }, file),
       ),
   };
 }

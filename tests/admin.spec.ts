@@ -40,16 +40,49 @@ type Audit = {
   occurred_at: string;
 };
 
+type Video = {
+  id: string;
+  title: string;
+  author: string;
+  author_url: string | null;
+  media_path: string | null;
+  cover_path: string | null;
+  subtitle_path: string | null;
+  sort_order: number;
+  version: number;
+  status: string;
+};
+
 async function gateway(page: Page, roles: string[], tokenValid = true) {
   const rows = structuredClone(applications);
+  const videos: Video[] = [];
+  const objects = new Map<string, string>();
   const audit: Audit[] = [];
-  const record = (target_id: string, actor_id: string, status: string) =>
+  const record = (
+    target_id: string,
+    actor_id: string,
+    status: string,
+    kind = "application",
+  ) =>
     audit.unshift({
       target_id,
       actor_id,
-      action: `application.${status}`,
+      action: `${kind}.${status}`,
       occurred_at: new Date().toISOString(),
     });
+  const editVideo = (v: Video, changes: Partial<Video>, actor: string) => {
+    const action =
+      changes.status && changes.status !== v.status
+        ? changes.status
+        : Object.keys(changes).some((k) => k.endsWith("_path"))
+          ? "files"
+          : "edited";
+    Object.assign(v, changes, { version: v.version + 1 });
+    record(v.id, actor, action, "video");
+  };
+  // Simulates another operator editing a video behind this page's back.
+  const editVideoElsewhere = (changes: Partial<Video>) =>
+    editVideo(videos[0], changes, "999888777");
   // Simulates another operator changing a row behind this page's back.
   const changeElsewhere = (id: string, status: string) => {
     rows.find((r) => r.id === id)!.status = status;
@@ -64,7 +97,7 @@ async function gateway(page: Page, roles: string[], tokenValid = true) {
     const cors = {
       "access-control-allow-origin": origin,
       "access-control-allow-headers":
-        "authorization,content-type,accept,prefer,x-device-id",
+        "authorization,content-type,accept,prefer,x-device-id,x-upsert",
       "access-control-allow-methods": "GET,POST,PATCH",
     };
     if (req.method() === "OPTIONS")
@@ -115,6 +148,52 @@ async function gateway(page: Page, roles: string[], tokenValid = true) {
         matched.map((a) => ({ id: a.id })),
       );
     }
+    if (url.pathname === "/v1/rdb/rest/videos") {
+      if (!roles.includes("videos.manage")) return json(200, []);
+      const q = url.searchParams;
+      if (req.method() === "POST") {
+        const v: Video = {
+          id: crypto.randomUUID(),
+          media_path: null,
+          cover_path: null,
+          subtitle_path: null,
+          version: 1,
+          status: "draft",
+          ...req.postDataJSON(),
+        };
+        videos.push(v);
+        record(v.id, "100200300", "created", "video");
+        return json(201, [v]);
+      }
+      const matched = videos.filter(
+        (v) =>
+          v.status !== "deleted" &&
+          (!q.get("id") || q.get("id") === `eq.${v.id}`) &&
+          (!q.get("version") || q.get("version") === `eq.${v.version}`),
+      );
+      if (req.method() === "PATCH") {
+        const changes = req.postDataJSON() as Partial<Video>;
+        for (const [k, path] of Object.entries(changes))
+          if (k.endsWith("_path") && !objects.has(String(path)))
+            return json(403, { code: "DATABASE_42501" });
+        for (const v of matched) editVideo(v, changes, "100200300");
+      }
+      return json(200, matched);
+    }
+    const object = /^\/v1\/storages\/object\/(sign\/)?media\/([^/]+)$/.exec(
+      url.pathname,
+    );
+    if (object && req.method() === "POST") {
+      const name = decodeURIComponent(object[2]);
+      if (object[1])
+        return objects.has(name)
+          ? json(200, { signedURL: `/object/sign/media/${name}?token=t` })
+          : json(404, { code: "STORAGE_OBJECT_NOT_FOUND" });
+      if (!roles.includes("videos.manage") || objects.has(name))
+        return json(400, { code: "STORAGE_UPLOAD_REJECTED" });
+      objects.set(name, req.headers()["x-upsert"]);
+      return json(200, { Key: `media/${name}` });
+    }
     if (url.pathname === "/v1/rdb/rest/audit_logs")
       return json(
         200,
@@ -124,7 +203,7 @@ async function gateway(page: Page, roles: string[], tokenValid = true) {
       );
     return json(404, {});
   });
-  return { calls, hosts, changeElsewhere };
+  return { calls, hosts, changeElsewhere, editVideoElsewhere, objects };
 }
 
 async function signIn(page: Page, password = "right-pass") {
@@ -240,4 +319,92 @@ test("managers change status, see who did it and never overwrite others", async 
 
   await page.reload();
   await expect(page.getByText("我 把状态改为「已联系」")).toBeVisible();
+});
+
+const mp4 = {
+  name: "trip.mp4",
+  mimeType: "video/mp4",
+  buffer: Buffer.concat([
+    Buffer.from([0, 0, 0, 0x18]),
+    Buffer.from("ftypisom"),
+    Buffer.alloc(8),
+  ]),
+};
+const png = {
+  name: "cover.png",
+  mimeType: "image/png",
+  buffer: Buffer.from("89504e470d0a1a0a0000000d49484452", "hex"),
+};
+
+test("video managers create, upload, publish and delete without overwriting others", async ({
+  page,
+}) => {
+  const { calls, editVideoElsewhere, objects } = await gateway(page, [
+    "videos.manage",
+  ]);
+  await page.goto(origin + "/admin/videos");
+  await signIn(page);
+  await expect(page.getByRole("heading", { name: "视频管理" })).toBeVisible();
+  await expect(page.getByText("还没有视频")).toBeVisible();
+
+  await page.getByLabel("标题").fill("Fiction Trip");
+  await page.getByLabel("作者", { exact: true }).fill("Ada");
+  await page.getByRole("button", { name: "新建草稿" }).click();
+  await expect(page).toHaveURL(/\/admin\/videos\/[0-9a-f-]{36}$/);
+  await expect(page.getByText("已新建草稿", { exact: false })).toBeVisible();
+  await expect(page.getByText("状态：草稿 · 第 1 版")).toBeVisible();
+  await expect(page.getByRole("button", { name: "上架" })).toBeDisabled();
+
+  const video = page.getByLabel("上传视频文件", { exact: false });
+  await video.setInputFiles(png);
+  await expect(page.getByText("文件格式不对", { exact: false })).toBeVisible();
+  expect(calls.some((c) => c.startsWith("POST /v1/storages/"))).toBe(false);
+
+  await video.setInputFiles(mp4);
+  await expect(page.getByText("已上传视频文件")).toBeVisible();
+  await expect(page.getByLabel("视频预览")).toHaveAttribute(
+    "src",
+    /^https:\/\/env-e2e\.api\.tcloudbasegateway\.com\/v1\/storages\/object\/sign\/media\/[0-9a-f-]{36}\.mp4\?token=t$/,
+  );
+  await page.getByLabel("上传封面", { exact: false }).setInputFiles(png);
+  await expect(page.getByText("已上传封面")).toBeVisible();
+  expect([...objects.values()]).toEqual(["false", "false"]);
+
+  await page.getByRole("button", { name: "上架" }).click();
+  await expect(
+    page.getByText("已上架，新访客 1 分钟内可以在首页看到。"),
+  ).toBeVisible();
+  await expect(page.getByText("状态：已上架 · 第 4 版")).toBeVisible();
+  await expect(page.getByText("我 上架了视频")).toBeVisible();
+
+  editVideoElsewhere({ title: "Renamed Elsewhere" });
+  await page.getByRole("button", { name: "下架" }).click();
+  await expect(
+    page.getByText("这个视频刚被其他人修改过", { exact: false }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("heading", { name: "Renamed Elsewhere" }),
+  ).toBeVisible();
+  await expect(page.getByText("用户 999888777 修改了基本信息")).toBeVisible();
+  await expect(page.getByText("状态：已上架 · 第 5 版")).toBeVisible();
+
+  await page.getByRole("button", { name: "删除" }).click();
+  await page.getByRole("button", { name: "取消" }).click();
+  await expect(page.getByRole("alertdialog")).toHaveCount(0);
+  await page.getByRole("button", { name: "删除" }).click();
+  await page.getByRole("button", { name: "确认删除" }).click();
+  await expect(page).toHaveURL(/\/admin\/videos$/);
+  await expect(page.getByText("已删除「Renamed Elsewhere」")).toBeVisible();
+  await expect(page.getByText("还没有视频")).toBeVisible();
+});
+
+test("staff without the video role are told so", async ({ page }) => {
+  await gateway(page, ["applications.read"]);
+  await page.goto(origin + "/admin/applications");
+  await signIn(page);
+  await page.getByRole("link", { name: "视频", exact: true }).click();
+  await expect(page.getByRole("alert")).toHaveText(
+    "这个账号还没有管理视频的权限，请联系管理员开通。",
+  );
+  await expect(page.getByRole("button", { name: "新建草稿" })).toHaveCount(0);
 });

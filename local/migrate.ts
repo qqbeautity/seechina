@@ -3,7 +3,8 @@ import type { PGlite } from "@electric-sql/pglite";
 
 const dir = new URL("../cloudbase/migrations/", import.meta.url);
 
-// CloudBase provides these gateway roles and auth helpers; PGlite does not.
+// CloudBase provides these gateway roles, auth helpers and storage tables;
+// PGlite does not. The storage tables keep only the columns this app uses.
 const builtins = `DO $$ BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='anon') THEN CREATE ROLE anon NOLOGIN; END IF;
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
@@ -12,7 +13,17 @@ END $$;
 CREATE SCHEMA IF NOT EXISTS auth;
 CREATE OR REPLACE FUNCTION auth.uid() RETURNS text LANGUAGE sql STABLE
   AS $fn$ SELECT nullif(current_setting('request.jwt.claim.sub', true), '') $fn$;
-GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;`;
+GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;
+CREATE SCHEMA IF NOT EXISTS storage;
+CREATE TABLE IF NOT EXISTS storage.buckets(id text PRIMARY KEY, name text NOT NULL UNIQUE,
+  public boolean DEFAULT false, file_size_limit bigint, allowed_mime_types text[]);
+CREATE TABLE IF NOT EXISTS storage.objects(id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  bucket_id text REFERENCES storage.buckets(id), name text, owner_id text, metadata jsonb,
+  created_at timestamptz DEFAULT now(), UNIQUE (bucket_id, name));
+ALTER TABLE storage.buckets ENABLE ROW LEVEL SECURITY;
+ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+GRANT USAGE ON SCHEMA storage TO anon, authenticated, service_role;
+GRANT ALL ON storage.buckets, storage.objects TO anon, authenticated, service_role;`;
 
 // Local only. CloudBase applies migrations with `tcb db pg migration`.
 export async function migrate(db: PGlite) {

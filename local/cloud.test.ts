@@ -327,6 +327,7 @@ test("local migration runner upgrades older stores and is idempotent", async () 
     "20261216171000_seechina_core.sql",
     "20261217060000_gateway_access.sql",
     "20261217090000_application_follow_up.sql",
+    "20261217120000_video_management.sql",
   ]);
   expect(
     (await db.query("SELECT 1 FROM pg_namespace WHERE nspname='seechina'"))

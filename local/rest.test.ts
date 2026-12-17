@@ -15,6 +15,7 @@ type Sent = {
   headers: Record<string, string>;
   body?: unknown;
 };
+const storage = "https://env-test.api.tcloudbasegateway.com/v1/storages/";
 
 function gateway(...replies: { status: number; body?: unknown }[]) {
   const sent: Sent[] = [];
@@ -23,7 +24,7 @@ function gateway(...replies: { status: number; body?: unknown }[]) {
       url,
       method: init.method ?? "GET",
       headers: init.headers as Record<string, string>,
-      body: init.body ? JSON.parse(init.body as string) : undefined,
+      body: typeof init.body === "string" ? JSON.parse(init.body) : init.body,
     });
     const { status, body } = replies.shift()!;
     return new Response(body === undefined ? null : JSON.stringify(body), {
@@ -210,10 +211,77 @@ test("status changes patch only the status, guarded by the last seen value", asy
 test("history reads only application status changes, newest first", async () => {
   const id = crypto.randomUUID();
   const { f, sent } = gateway({ status: 200, body: [] });
-  await restAdminStore("env-test", "operator-token", f).history(id);
+  await restAdminStore("env-test", "operator-token", f).history(
+    "application",
+    id,
+  );
   const url = new URL(sent[0].url);
   expect(url.pathname).toBe("/v1/rdb/rest/audit_logs");
   expect(url.searchParams.get("target_id")).toBe(`eq.${id}`);
   expect(url.searchParams.get("action")).toBe("like.application.*");
   expect(url.searchParams.get("order")).toBe("occurred_at.desc,id.desc");
+});
+
+test("video edits are guarded by version and skip deleted rows", async () => {
+  const id = crypto.randomUUID();
+  const { f, sent } = gateway(
+    { status: 200, body: [] },
+    { status: 201, body: [{ id }] },
+    { status: 200, body: [] },
+  );
+  const store = restAdminStore("env-test", "operator-token", f);
+  expect(await store.editVideo(id, 3, { title: "New" })).toBeUndefined();
+  await store.addVideo({
+    title: "T",
+    author: "A",
+    author_url: null,
+    sort_order: 0,
+  });
+  await store.history("video", id);
+  const edit = new URL(sent[0].url);
+  expect(sent[0]).toMatchObject({ method: "PATCH", body: { title: "New" } });
+  expect(edit.pathname).toBe("/v1/rdb/rest/videos");
+  expect(edit.searchParams.get("id")).toBe(`eq.${id}`);
+  expect(edit.searchParams.get("version")).toBe("eq.3");
+  expect(edit.searchParams.get("status")).toBe("neq.deleted");
+  expect(sent[1]).toMatchObject({
+    method: "POST",
+    headers: { Prefer: "return=representation" },
+  });
+  expect(new URL(sent[2].url).searchParams.get("action")).toBe("like.video.*");
+});
+
+test("uploads never overwrite and previews are short-lived signed links", async () => {
+  const { f, sent } = gateway(
+    { status: 200, body: { Key: "media/a.mp4" } },
+    { status: 200, body: { signedURL: "/object/sign/media/a.mp4?token=t" } },
+    { status: 200, body: { fullSignedURL: "https://cdn.example/a.mp4?t=1" } },
+    { status: 404, body: { code: "STORAGE_OBJECT_NOT_FOUND" } },
+    { status: 413, body: { code: "STORAGE_ENTITY_TOO_LARGE" } },
+  );
+  const store = restAdminStore("env-test", "operator-token", f);
+  const file = new Blob(["x"], { type: "video/mp4" });
+  await store.upload("a.mp4", file);
+  expect(sent[0]).toMatchObject({
+    url: storage + "object/media/a.mp4",
+    method: "POST",
+    headers: { Authorization: "Bearer operator-token", "x-upsert": "false" },
+  });
+  const form = sent[0].body as FormData;
+  expect(form.get("cacheControl")).toBe("60");
+  expect((form.get("") as Blob).type).toBe("video/mp4");
+
+  expect(await store.previewUrl("a.mp4")).toBe(
+    storage + "object/sign/media/a.mp4?token=t",
+  );
+  expect(sent[1]).toMatchObject({
+    url: storage + "object/sign/media/a.mp4",
+    body: { expiresIn: 3600 },
+  });
+  expect(await store.previewUrl("a.mp4")).toBe("https://cdn.example/a.mp4?t=1");
+  expect(await store.previewUrl("gone.mp4")).toBeUndefined();
+  await expect(store.upload("b.mp4", file)).rejects.toMatchObject({
+    status: 413,
+    code: undefined,
+  });
 });
