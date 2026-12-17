@@ -1,0 +1,136 @@
+import {
+  applicationColumns,
+  videoColumns,
+  type AdminStore,
+  type ApplicationRow,
+  type Row,
+  type Store,
+  type Stored,
+} from "../cloudbase/functions/store.js";
+
+export type Sql = {
+  query<T = Row>(
+    text: string,
+    params?: unknown[],
+  ): Promise<{ rows: T[]; affectedRows?: number }>;
+};
+export type Db = Sql & {
+  transaction<T>(fn: (t: Sql) => Promise<T>): Promise<T>;
+};
+
+// Local stand-in for the CloudBase gateway: each call runs as the role its
+// credential maps to, so grants and RLS are exercised as in the cloud.
+function as<T>(
+  db: Db,
+  role: "service_role" | "authenticated",
+  fn: (t: Sql) => Promise<T>,
+  uid?: string,
+) {
+  return db.transaction(async (t) => {
+    await t.query(`SET LOCAL ROLE ${role}`);
+    if (uid !== undefined)
+      await t.query("SELECT set_config('request.jwt.claim.sub',$1,true)", [
+        uid,
+      ]);
+    return fn(t);
+  });
+}
+
+export function sqlStore(db: Db): Store {
+  const run = <T>(fn: (t: Sql) => Promise<T>) => as(db, "service_role", fn);
+  return {
+    async saveApplication(row) {
+      try {
+        await run((t) =>
+          t.query(
+            "INSERT INTO applications(request_id,form,privacy_version) VALUES($1,$2,$3)",
+            [row.request_id, JSON.stringify(row.form), row.privacy_version],
+          ),
+        );
+        return {
+          created: true,
+          form: row.form,
+          privacy_version: row.privacy_version,
+        };
+      } catch (err) {
+        if ((err as { code?: string }).code !== "23505") throw err;
+        const existing = (
+          await run((t) =>
+            t.query<{ form: Stored; privacy_version: string }>(
+              "SELECT form,privacy_version FROM applications WHERE request_id=$1",
+              [row.request_id],
+            ),
+          )
+        ).rows[0];
+        if (!existing) throw err;
+        return { created: false, ...existing };
+      }
+    },
+    async saveEvents(rows) {
+      if (!rows.length) return 0;
+      // Keys come only from the strict schemas in src/events.ts.
+      const cols = [...new Set(rows.flatMap((r) => Object.keys(r)))].join(",");
+      const inserted = await run((t) =>
+        t.query(
+          `INSERT INTO events(${cols}) SELECT ${cols} FROM json_populate_recordset(null::events,$1)
+ON CONFLICT (event_id) DO NOTHING RETURNING event_id`,
+          [JSON.stringify(rows)],
+        ),
+      );
+      return inserted.rows.length;
+    },
+    async publishedVideos(limit, offset) {
+      const cols = videoColumns.replace(
+        "view_count",
+        "view_count::float8 AS view_count",
+      );
+      return (
+        await run((t) =>
+          t.query(
+            `SELECT ${cols} FROM published_videos ORDER BY sort_order,id LIMIT $1 OFFSET $2`,
+            [limit, offset],
+          ),
+        )
+      ).rows;
+    },
+  };
+}
+
+export function sqlAdminStore(db: Db, userId: string): AdminStore {
+  const run = <T>(fn: (t: Sql) => Promise<T>) =>
+    as(db, "authenticated", fn, userId);
+  return {
+    async ownRoles() {
+      return (
+        await run((t) =>
+          t.query<{ role: string }>(
+            "SELECT role FROM staff_roles WHERE enabled",
+          ),
+        )
+      ).rows.map((r) => r.role);
+    },
+    async applications({ from, until, status, limit, offset }) {
+      return (
+        await run((t) =>
+          t.query<ApplicationRow>(
+            `SELECT ${applicationColumns} FROM applications
+WHERE submitted_at >= $1::timestamptz AND submitted_at < $2::timestamptz
+  AND ($3::text IS NULL OR status=$3)
+ORDER BY submitted_at DESC,id LIMIT $4 OFFSET $5`,
+            [from, until, status ?? null, limit, offset],
+          ),
+        )
+      ).rows;
+    },
+    async application(id) {
+      return (
+        await run((t) =>
+          t.query<ApplicationRow>(
+            `SELECT ${applicationColumns} FROM applications WHERE id=$1`,
+            [id],
+          ),
+        )
+      ).rows[0];
+    },
+  };
+}

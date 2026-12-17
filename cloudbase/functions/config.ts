@@ -9,7 +9,8 @@ const origin = z.string().refine((value) => {
   }
 });
 const schema = z.object({
-  DATABASE_URL: z.string().regex(/^postgres(ql)?:\/\/\S+$/),
+  CLOUDBASE_ENV_ID: z.string().regex(/^[a-z0-9-]{1,64}$/),
+  CLOUDBASE_APIKEY: z.string().trim().min(1),
   ALLOWED_ORIGINS: z
     .string()
     .transform((v) =>
@@ -23,7 +24,8 @@ const schema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(9000),
 });
 export type ServerConfig = {
-  databaseUrl: string;
+  envId: string;
+  apiKey: string;
   origins: string[];
   privacyVersion: string;
   port: number;
@@ -41,7 +43,8 @@ export function serverConfig(
     throw Error(`Missing or invalid server config: ${keys.join(", ")}`);
   }
   return {
-    databaseUrl: parsed.data.DATABASE_URL,
+    envId: parsed.data.CLOUDBASE_ENV_ID,
+    apiKey: parsed.data.CLOUDBASE_APIKEY,
     origins: parsed.data.ALLOWED_ORIGINS,
     privacyVersion: parsed.data.PRIVACY_VERSION,
     port: parsed.data.PORT,

@@ -16,6 +16,7 @@ import {
 import { events } from "./events.js";
 import { videos } from "./videos.js";
 import { migrate } from "./migrate.js";
+import { sqlAdminStore, sqlStore } from "./store.js";
 
 export const paging = {
   page: z.coerce.number().int().min(1).max(100000).default(1),
@@ -36,8 +37,9 @@ function localIdentity(user: unknown): Identity {
 export async function createApp(path?: string) {
   const db = new PGlite(path);
   await migrate(db);
-  await db.exec(`SET search_path TO seechina,pg_catalog;
-CREATE TABLE IF NOT EXISTS local_media(path text primary key,mime text not null,body bytea not null);
+  const store = sqlStore(db);
+  const operator = (userId: string) => sqlAdminStore(db, userId);
+  await db.exec(`CREATE TABLE IF NOT EXISTS local_media(path text primary key,mime text not null,body bytea not null);
 INSERT INTO staff_roles VALUES ('operator','applications.read',true),('operator','applications.manage',true),
 ('reader','applications.read',true),('disabled','applications.read',false),('editor','videos.manage',true),('analyst','analytics.read',true)
 ON CONFLICT DO NOTHING`);
@@ -94,29 +96,29 @@ ON CONFLICT DO NOTHING`);
     "/api/applications",
     { config: { rateLimit: { max: 30, timeWindow: "1 minute" } } },
     async (req, res) => {
-      const result = await submitApplication(db, req.body, "demo", (m) =>
+      const result = await submitApplication(store, req.body, "demo", (m) =>
         req.log.warn(m),
       );
       return res.code(result.status).send(result.body);
     },
   );
   app.post("/api/events", async (req, res) => {
-    const result = await recordEvents(db, req.body);
+    const result = await recordEvents(store, req.body);
     return res.code(result.status).send(result.body);
   });
   app.get("/api/videos", async (req, res) => {
-    const result = await listVideos(db, req.query);
+    const result = await listVideos(store, req.query);
     return res.code(result.status).send(result.body);
   });
   app.get("/api/admin/applications", async (req, res) => {
     const identity = localIdentity(req.headers["x-local-user"]);
-    const result = await listApplications(db, identity, req.query);
+    const result = await listApplications(operator, identity, req.query);
     return res.code(result.status).send(result.body);
   });
   app.get("/api/admin/applications/:id", async (req, res) => {
     const identity = localIdentity(req.headers["x-local-user"]);
     const { id } = req.params as { id: string };
-    const result = await getApplication(db, identity, id);
+    const result = await getApplication(operator, identity, id);
     return res.code(result.status).send(result.body);
   });
   app.patch("/api/admin/applications/:id", async (req, res) => {

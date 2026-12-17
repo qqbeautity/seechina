@@ -3,8 +3,20 @@ import type { PGlite } from "@electric-sql/pglite";
 
 const dir = new URL("../cloudbase/migrations/", import.meta.url);
 
+// CloudBase provides these gateway roles and auth helpers; PGlite does not.
+const builtins = `DO $$ BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='anon') THEN CREATE ROLE anon NOLOGIN; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='authenticated') THEN CREATE ROLE authenticated NOLOGIN; END IF;
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='service_role') THEN CREATE ROLE service_role NOLOGIN BYPASSRLS; END IF;
+END $$;
+CREATE SCHEMA IF NOT EXISTS auth;
+CREATE OR REPLACE FUNCTION auth.uid() RETURNS text LANGUAGE sql STABLE
+  AS $fn$ SELECT nullif(current_setting('request.jwt.claim.sub', true), '') $fn$;
+GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_role;`;
+
 // Local only. CloudBase applies migrations with `tcb db pg migration`.
 export async function migrate(db: PGlite) {
+  await db.exec(builtins);
   await db.exec(
     "CREATE TABLE IF NOT EXISTS public.local_migrations(name text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())",
   );
@@ -16,6 +28,11 @@ export async function migrate(db: PGlite) {
       )
     ).rows.map((r) => r.name),
   );
+  const removed = [...applied].filter((name) => !files.includes(name));
+  if (removed.length)
+    throw Error(
+      `Local store was built from removed migrations (${removed.join(", ")}); delete .seechina-local/ and restart.`,
+    );
   // Stores created before this runner contain only the first migration.
   if (
     !applied.size &&

@@ -1,6 +1,8 @@
 import { z } from "zod";
 import { canReadApplications } from "./applications.js";
-import { paging, type Db, type Reply, type Sql } from "./public.js";
+import { paging, type Reply } from "./public.js";
+import { GatewayError } from "./rest.js";
+import type { AdminStore, ApplicationRow } from "./store.js";
 
 // Must come from server-side session verification, never from request input.
 export type Identity =
@@ -17,25 +19,23 @@ const invalid = (e: z.ZodError): Reply => ({
   status: 422,
   body: { fields: e.issues.map((i) => i.path.join(".")) },
 });
+// Shanghai has no daylight saving time.
+const shanghaiMidnight = (date: string) => `${date}T00:00:00+08:00`;
 
-// Runs as the read-only admin role, even on a more privileged connection.
+// The store carries the operator's own credential, so RLS enforces the same
+// rule even if this check is bypassed.
 async function asApplicationReader(
-  db: Db,
+  connect: (userId: string) => AdminStore,
   identity: Identity,
-  fn: (t: Sql) => Promise<Reply>,
+  fn: (store: AdminStore) => Promise<Reply>,
 ): Promise<Reply> {
   if (identity.kind === "anonymous")
     return { status: 401, body: { error: "unauthenticated" } };
   if (identity.kind === "expired" || identity.expiresAtMs <= Date.now())
     return { status: 401, body: { error: "session_expired" } };
-  return db.transaction(async (t) => {
-    await t.query("SET LOCAL ROLE seechina_admin");
-    const roles = (
-      await t.query<{ role: string }>(
-        "SELECT role FROM seechina.staff_roles WHERE user_id=$1 AND enabled",
-        [identity.userId],
-      )
-    ).rows.map((r) => r.role);
+  const store = connect(identity.userId);
+  try {
+    const roles = await store.ownRoles();
     const staff = {
       enabled: roles.length > 0,
       expiresAtMs: identity.expiresAtMs,
@@ -43,46 +43,51 @@ async function asApplicationReader(
     };
     if (!canReadApplications(staff))
       return { status: 403, body: { error: "forbidden" } };
-    return fn(t);
-  });
+    return await fn(store);
+  } catch (err) {
+    if (err instanceof GatewayError && err.status === 401)
+      return { status: 401, body: { error: "session_expired" } };
+    throw err;
+  }
 }
 
+const masked = ({ id, status, submitted_at, form }: ApplicationRow) => ({
+  id,
+  status,
+  submitted_at,
+  name: form.name,
+  email: `***@${String(form.email ?? "").split("@")[1] ?? ""}`,
+});
+
 export function listApplications(
-  db: Db,
+  connect: (userId: string) => AdminStore,
   identity: Identity,
   query: unknown,
 ): Promise<Reply> {
-  return asApplicationReader(db, identity, async (t) => {
+  return asApplicationReader(connect, identity, async (store) => {
     const parsed = listQuery.safeParse(query);
     if (!parsed.success) return invalid(parsed.error);
     const { from, until, status, page, size } = parsed.data;
-    const rows = await t.query(
-      `SELECT id,status,submitted_at,form->>'name' AS name,'***@'||split_part(form->>'email','@',2) AS email
-FROM seechina.applications
-WHERE submitted_at >= $1::date::timestamp AT TIME ZONE 'Asia/Shanghai'
-  AND submitted_at < $2::date::timestamp AT TIME ZONE 'Asia/Shanghai'
-  AND ($3::text IS NULL OR status=$3)
-ORDER BY submitted_at DESC,id LIMIT $4 OFFSET $5`,
-      [from, until, status ?? null, size, (page - 1) * size],
-    );
-    return { status: 200, body: rows.rows };
+    const rows = await store.applications({
+      from: shanghaiMidnight(from),
+      until: shanghaiMidnight(until),
+      status,
+      limit: size,
+      offset: (page - 1) * size,
+    });
+    return { status: 200, body: rows.map(masked) };
   });
 }
 
 export function getApplication(
-  db: Db,
+  connect: (userId: string) => AdminStore,
   identity: Identity,
   id: unknown,
 ): Promise<Reply> {
-  return asApplicationReader(db, identity, async (t) => {
+  return asApplicationReader(connect, identity, async (store) => {
     const parsed = z.uuid().safeParse(id);
     if (!parsed.success) return { status: 422, body: { fields: ["id"] } };
-    const row = (
-      await t.query(
-        "SELECT id,status,submitted_at,form FROM seechina.applications WHERE id=$1",
-        [parsed.data],
-      )
-    ).rows[0];
+    const row = await store.application(parsed.data);
     return row
       ? { status: 200, body: row }
       : { status: 404, body: { error: "not_found" } };

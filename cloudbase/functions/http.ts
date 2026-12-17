@@ -4,9 +4,9 @@ import {
   listVideos,
   recordEvents,
   submitApplication,
-  type Db,
   type Reply,
 } from "./public.js";
+import type { Store } from "./store.js";
 import type { ServerConfig } from "./config.js";
 
 const LIMIT = 65536;
@@ -38,7 +38,7 @@ async function readJson(req: IncomingMessage) {
 
 // Logs carry a reference, route and status only, never request bodies.
 export function createHandler(
-  db: Db,
+  store: Store,
   config: Pick<ServerConfig, "origins" | "privacyVersion">,
   log: Log = (entry) => console.error(JSON.stringify(entry)),
 ) {
@@ -83,7 +83,7 @@ export function createHandler(
     try {
       let result: Reply;
       if (req.method === "GET") {
-        result = await listVideos(db, Object.fromEntries(url.searchParams));
+        result = await listVideos(store, Object.fromEntries(url.searchParams));
         if (result.status === 200)
           headers["Cache-Control"] = "public, max-age=30";
       } else {
@@ -99,8 +99,8 @@ export function createHandler(
         if (body === INVALID) return reply(400, { error: "invalid_json" });
         result =
           url.pathname === "/api/events"
-            ? await recordEvents(db, body)
-            : await submitApplication(db, body, config.privacyVersion, () =>
+            ? await recordEvents(store, body)
+            : await submitApplication(store, body, config.privacyVersion, () =>
                 log({ ref, warning: "analytics_unavailable" }),
               );
       }

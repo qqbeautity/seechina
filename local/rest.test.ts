@@ -1,0 +1,185 @@
+import { expect, test } from "vitest";
+import {
+  GatewayError,
+  restAdminStore,
+  restStore,
+} from "../cloudbase/functions/rest.js";
+import { recordEvents } from "../cloudbase/functions/public.js";
+import { application } from "../src/application.js";
+import { sample } from "../src/sample.js";
+
+const base = "https://env-test.api.tcloudbasegateway.com/v1/rdb/rest/";
+type Sent = {
+  url: string;
+  method: string;
+  headers: Record<string, string>;
+  body?: unknown;
+};
+
+function gateway(...replies: { status: number; body?: unknown }[]) {
+  const sent: Sent[] = [];
+  const f = (async (url: string, init: RequestInit) => {
+    sent.push({
+      url,
+      method: init.method ?? "GET",
+      headers: init.headers as Record<string, string>,
+      body: init.body ? JSON.parse(init.body as string) : undefined,
+    });
+    const { status, body } = replies.shift()!;
+    return new Response(body === undefined ? null : JSON.stringify(body), {
+      status,
+    });
+  }) as typeof fetch;
+  return { f, sent };
+}
+const { request_id, privacy_version, ...form } = application.parse(sample);
+
+test("new applications are posted with the API key", async () => {
+  const { f, sent } = gateway({ status: 201 });
+  expect(
+    await restStore("env-test", "key", f).saveApplication({
+      request_id,
+      form,
+      privacy_version,
+    }),
+  ).toEqual({ created: true, form, privacy_version });
+  expect(sent).toEqual([
+    {
+      url: base + "applications",
+      method: "POST",
+      headers: expect.objectContaining({
+        Authorization: "Bearer key",
+        Prefer: "return=minimal",
+        "Content-Type": "application/json",
+      }),
+      body: { request_id, form, privacy_version },
+    },
+  ]);
+});
+
+test("a repeated request returns the stored application", async () => {
+  const stored = { form: { ...form, name: "Stored" }, privacy_version };
+  const { f, sent } = gateway(
+    { status: 409, body: { code: "DATABASE_23505" } },
+    { status: 200, body: [stored] },
+  );
+  expect(
+    await restStore("env-test", "key", f).saveApplication({
+      request_id,
+      form,
+      privacy_version,
+    }),
+  ).toEqual({ created: false, ...stored });
+  const lookup = new URL(sent[1].url);
+  expect(lookup.searchParams.get("request_id")).toBe(`eq.${request_id}`);
+  expect(lookup.searchParams.get("select")).toBe("form,privacy_version");
+
+  const missing = gateway(
+    { status: 409, body: { code: "DATABASE_23505" } },
+    { status: 200, body: [] },
+  );
+  await expect(
+    restStore("env-test", "key", missing.f).saveApplication({
+      request_id,
+      form,
+      privacy_version,
+    }),
+  ).rejects.toBeInstanceOf(GatewayError);
+});
+
+test("event batches share one column set and report inserted rows", async () => {
+  const { f, sent } = gateway({ status: 201, body: [{ event_id: "a" }] });
+  const count = await restStore("env-test", "key", f).saveEvents([
+    { event_id: "a", event_name: "page_view", page: "/" },
+    { event_id: "b", event_name: "form_open" },
+  ]);
+  expect(count).toBe(1);
+  expect(sent[0].url).toBe(base + "events?select=event_id");
+  expect(sent[0].headers.Prefer).toBe(
+    "return=representation,resolution=ignore-duplicates",
+  );
+  expect(sent[0].body).toEqual([
+    { event_id: "a", event_name: "page_view", page: "/" },
+    { event_id: "b", event_name: "form_open", page: null },
+  ]);
+});
+
+test("database errors keep the SQLSTATE but never the response text", async () => {
+  const { f } = gateway({
+    status: 400,
+    body: { code: "DATABASE_23503", message: `rejected ${sample.email}` },
+  });
+  const err = await restStore("env-test", "key", f)
+    .saveEvents([{ event_id: "a" }])
+    .catch((e: unknown) => e);
+  expect(err).toMatchObject({ status: 400, code: "23503" });
+  expect(JSON.stringify(err) + String(err)).not.toContain(sample.email);
+
+  const bad = gateway({ status: 400, body: { code: "DATABASE_23503" } });
+  expect(
+    await recordEvents(restStore("env-test", "key", bad.f), {
+      visitor_id: crypto.randomUUID(),
+      session_id: crypto.randomUUID(),
+      consent: true,
+      events: [
+        {
+          event_id: crypto.randomUUID(),
+          event_name: "video_start",
+          video_id: crypto.randomUUID(),
+          play_id: crypto.randomUUID(),
+        },
+      ],
+    }),
+  ).toEqual({ status: 422, body: { error: "invalid_reference" } });
+
+  const gatewayCode = gateway({
+    status: 404,
+    body: { code: "DATABASE_PGRST205" },
+  });
+  expect(
+    await restStore("env-test", "key", gatewayCode.f)
+      .publishedVideos(1, 0)
+      .catch((e: unknown) => e),
+  ).toMatchObject({ status: 404, code: undefined });
+});
+
+test("published videos are paged in display order", async () => {
+  const { f, sent } = gateway({ status: 200, body: [] });
+  await restStore("env-test", "key", f).publishedVideos(20, 40);
+  const url = new URL(sent[0].url);
+  expect(url.pathname).toBe("/v1/rdb/rest/published_videos");
+  expect(url.searchParams.get("order")).toBe("sort_order.asc,id.asc");
+  expect(url.searchParams.get("limit")).toBe("20");
+  expect(url.searchParams.get("offset")).toBe("40");
+});
+
+test("admin reads use the operator's own token and Shanghai boundaries", async () => {
+  const { f, sent } = gateway(
+    { status: 200, body: [{ role: "applications.read" }] },
+    { status: 200, body: [] },
+    { status: 401, body: { code: "INVALID_ACCESS_TOKEN" } },
+  );
+  const store = restAdminStore("env-test", "operator-token", f);
+  expect(await store.ownRoles()).toEqual(["applications.read"]);
+  await store.applications({
+    from: "2026-12-01T00:00:00+08:00",
+    until: "2026-12-02T00:00:00+08:00",
+    status: "pending",
+    limit: 20,
+    offset: 0,
+  });
+  await expect(store.application(crypto.randomUUID())).rejects.toMatchObject({
+    status: 401,
+  });
+  expect(
+    sent.every((s) => s.headers.Authorization === "Bearer operator-token"),
+  ).toBe(true);
+  expect(new URL(sent[0].url).searchParams.get("enabled")).toBe("eq.true");
+  const list = new URL(sent[1].url).searchParams;
+  expect(list.getAll("submitted_at")).toEqual([
+    "gte.2026-12-01T00:00:00+08:00",
+    "lt.2026-12-02T00:00:00+08:00",
+  ]);
+  expect(list.get("status")).toBe("eq.pending");
+  expect(list.get("order")).toBe("submitted_at.desc,id.asc");
+});

@@ -2,14 +2,17 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { randomUUID as uuid } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import { migrate } from "./migrate.js";
+import { sqlAdminStore } from "./store.js";
 import {
   getApplication,
   listApplications,
   type Identity,
 } from "../cloudbase/functions/admin.js";
+import { GatewayError } from "../cloudbase/functions/rest.js";
 import { sample } from "../src/sample.js";
 
 const db = new PGlite();
+const connect = (userId: string) => sqlAdminStore(db, userId);
 const user = (userId: string, expiresAtMs = Date.now() + 60000): Identity => ({
   kind: "user",
   userId,
@@ -25,10 +28,10 @@ const ids = { early: uuid(), late: uuid() };
 
 beforeAll(async () => {
   await migrate(db);
-  await db.exec(`INSERT INTO seechina.staff_roles VALUES
+  await db.exec(`INSERT INTO staff_roles VALUES
 ('reader','applications.read',true),('editor','videos.manage',true),('disabled','applications.read',false)`);
   await db.query(
-    `INSERT INTO seechina.applications(id,request_id,form,privacy_version,status,submitted_at) VALUES
+    `INSERT INTO applications(id,request_id,form,privacy_version,status,submitted_at) VALUES
 ($1,gen_random_uuid(),$3,'demo','pending','2026-12-01T02:00:00Z'),
 ($2,gen_random_uuid(),$4,'demo','contacted','2026-12-02T02:00:00Z')`,
     [
@@ -61,8 +64,8 @@ describe("who may read applications", () => {
     "%s is refused list and detail",
     async (_, identity, status, error) => {
       for (const reply of [
-        await listApplications(db, identity, {}),
-        await getApplication(db, identity, ids.early),
+        await listApplications(connect, identity, {}),
+        await getApplication(connect, identity, ids.early),
       ]) {
         expect(reply).toEqual({ status, body: { error } });
       }
@@ -71,14 +74,30 @@ describe("who may read applications", () => {
 
   test("refusal happens before input is validated", async () => {
     expect(
-      (await getApplication(db, { kind: "anonymous" }, "not-a-uuid")).status,
+      (await getApplication(connect, { kind: "anonymous" }, "not-a-uuid"))
+        .status,
     ).toBe(401);
+  });
+
+  test("a token the gateway rejects counts as an expired session", async () => {
+    const rejected = () => {
+      throw new GatewayError(401);
+    };
+    const store = () => ({
+      ownRoles: rejected,
+      applications: rejected,
+      application: rejected,
+    });
+    expect(await listApplications(store, reader, {})).toEqual({
+      status: 401,
+      body: { error: "session_expired" },
+    });
   });
 });
 
 describe("authorized reader", () => {
   test("lists newest first with masked emails only", async () => {
-    const reply = await listApplications(db, reader, {});
+    const reply = await listApplications(connect, reader, {});
     expect(reply.status).toBe(200);
     const rows = reply.body as {
       id: string;
@@ -96,7 +115,9 @@ describe("authorized reader", () => {
   test("filters by status, Shanghai date range and page", async () => {
     const list = async (query: object) =>
       (
-        (await listApplications(db, reader, query)).body as { id: string }[]
+        (await listApplications(connect, reader, query)).body as {
+          id: string;
+        }[]
       ).map((r) => r.id);
     expect(await list({ status: "pending" })).toEqual([ids.early]);
     expect(await list({ from: "2026-12-02" })).toEqual([ids.late]);
@@ -114,13 +135,13 @@ describe("authorized reader", () => {
       { email: "x" },
     ])
       expect(
-        (await listApplications(db, reader, query)).status,
+        (await listApplications(connect, reader, query)).status,
         JSON.stringify(query),
       ).toBe(422);
   });
 
   test("reads one application in full", async () => {
-    const reply = await getApplication(db, reader, ids.early);
+    const reply = await getApplication(connect, reader, ids.early);
     expect(reply.status).toBe(200);
     expect(reply.body).toMatchObject({
       id: ids.early,
@@ -130,32 +151,51 @@ describe("authorized reader", () => {
   });
 
   test("returns 404 for a missing id and 422 for a malformed one", async () => {
-    expect(await getApplication(db, reader, uuid())).toEqual({
+    expect(await getApplication(connect, reader, uuid())).toEqual({
       status: 404,
       body: { error: "not_found" },
     });
-    expect((await getApplication(db, reader, "not-a-uuid")).status).toBe(422);
+    expect((await getApplication(connect, reader, "not-a-uuid")).status).toBe(
+      422,
+    );
   });
 });
 
-test("the admin role can only read staff roles and applications", async () => {
-  const asAdmin = (sql: string) =>
+describe("the database itself limits operators", () => {
+  const as = (uid: string, sql: string) =>
     db.transaction(async (t) => {
-      await t.query("SET LOCAL ROLE seechina_admin");
+      await t.query("SET LOCAL ROLE authenticated");
+      await t.query("SELECT set_config('request.jwt.claim.sub',$1,true)", [
+        uid,
+      ]);
       return t.query(sql);
     });
-  for (const sql of [
-    "UPDATE seechina.applications SET status='archived'",
-    "DELETE FROM seechina.applications",
-    "INSERT INTO seechina.staff_roles VALUES ('visitor','applications.read',true)",
-    "UPDATE seechina.staff_roles SET enabled=true",
-    "SELECT * FROM seechina.audit_logs",
-    "SELECT * FROM seechina.events",
-    "SELECT * FROM seechina.videos",
-  ])
-    await expect(asAdmin(sql), sql).rejects.toThrow(/permission denied/);
-  expect(
-    (await asAdmin("SELECT count(*)::int AS n FROM seechina.applications"))
-      .rows,
-  ).toEqual([{ n: 2 }]);
+
+  test("only enabled applications.read holders see applications", async () => {
+    const count = "SELECT count(*)::int AS n FROM applications";
+    expect((await as("reader", count)).rows).toEqual([{ n: 2 }]);
+    for (const uid of ["editor", "disabled", "visitor"])
+      expect((await as(uid, count)).rows, uid).toEqual([{ n: 0 }]);
+  });
+
+  test("operators see only their own staff roles", async () => {
+    expect(
+      (await as("reader", "SELECT user_id FROM staff_roles")).rows,
+    ).toEqual([{ user_id: "reader" }]);
+  });
+
+  test("operators cannot change anything or read other tables", async () => {
+    for (const sql of [
+      "UPDATE applications SET status='archived'",
+      "DELETE FROM applications",
+      "INSERT INTO applications(request_id,form,privacy_version) VALUES(gen_random_uuid(),'{}','demo')",
+      "INSERT INTO staff_roles VALUES ('visitor','applications.read',true)",
+      "UPDATE staff_roles SET enabled=true",
+      "SELECT * FROM audit_logs",
+      "SELECT * FROM events",
+      "SELECT * FROM videos",
+      "SELECT * FROM published_videos",
+    ])
+      await expect(as("reader", sql), sql).rejects.toThrow(/permission denied/);
+  });
 });

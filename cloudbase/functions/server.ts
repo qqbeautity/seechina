@@ -1,14 +1,9 @@
 import { createServer } from "node:http";
-import pg from "pg";
 import { serverConfig } from "./config.js";
 import { createHandler } from "./http.js";
-import { poolDb } from "./db.js";
+import { restStore } from "./rest.js";
 
 const config = serverConfig(process.env);
-const pool = new pg.Pool({
-  connectionString: config.databaseUrl,
-  max: 5,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 5000,
-});
-createServer(createHandler(poolDb(pool), config)).listen(config.port);
+createServer(
+  createHandler(restStore(config.envId, config.apiKey), config),
+).listen(config.port);

@@ -6,16 +6,17 @@ import { PGlite } from "@electric-sql/pglite";
 import { migrate } from "./migrate.js";
 import { createHandler } from "../cloudbase/functions/http.js";
 import { serverConfig } from "../cloudbase/functions/config.js";
-import type { Db } from "../cloudbase/functions/public.js";
+import type { Store } from "../cloudbase/functions/store.js";
+import { sqlStore } from "./store.js";
 import { sample } from "../src/sample.js";
 
 const origin = "https://seechina.example";
 type Reply = { status: number; headers: IncomingHttpHeaders; json: unknown };
 type Call = { body?: unknown; headers?: Record<string, string | undefined> };
 
-async function serve(db: Db, log: Record<string, unknown>[] = []) {
+async function serve(store: Store, log: Record<string, unknown>[] = []) {
   const server = createServer(
-    createHandler(db, { origins: [origin], privacyVersion: "demo" }, (e) =>
+    createHandler(store, { origins: [origin], privacyVersion: "demo" }, (e) =>
       log.push(e),
     ),
   );
@@ -70,7 +71,7 @@ async function serve(db: Db, log: Record<string, unknown>[] = []) {
 test("public HTTP function: receipts, CORS, limits and privacy-safe errors", async () => {
   const db = new PGlite();
   await migrate(db);
-  const { call, close } = await serve(db);
+  const { call, close } = await serve(sqlStore(db));
   try {
     const first = await call("POST", "/api/applications", { body: sample });
     expect(first.status).toBe(201);
@@ -115,7 +116,7 @@ test("public HTTP function: receipts, CORS, limits and privacy-safe errors", asy
     expect(
       (
         await db.query(
-          "SELECT 1 FROM seechina.events WHERE event_name='form_success' AND request_id=$1",
+          "SELECT 1 FROM events WHERE event_name='form_success' AND request_id=$1",
           [request_id],
         )
       ).rows,
@@ -133,7 +134,7 @@ test("public HTTP function: receipts, CORS, limits and privacy-safe errors", asy
     expect(
       (
         await db.query<{ source_code: string }>(
-          "SELECT source_code FROM seechina.events WHERE event_id=$1",
+          "SELECT source_code FROM events WHERE event_id=$1",
           [event.event_id],
         )
       ).rows[0].source_code,
@@ -163,7 +164,7 @@ test("public HTTP function: receipts, CORS, limits and privacy-safe errors", asy
     ).toBe(422);
 
     await db.query(
-      `INSERT INTO seechina.videos(title,author,media_path,cover_path,status,view_count,view_source,sort_order)
+      `INSERT INTO videos(title,author,media_path,cover_path,status,view_count,view_source,sort_order)
 VALUES('Draft','A','m0','c0','draft',NULL,NULL,0),('Live','B','m1','c1','published',1234,'YouTube',1)`,
     );
     const list = await call("GET", "/api/videos?page=1&size=3", {
@@ -219,7 +220,10 @@ test("unexpected failures return a reference without logging personal data", asy
     throw Object.assign(Error("connection refused"), { code: "ECONNREFUSED" });
   };
   const log: Record<string, unknown>[] = [];
-  const { call, close } = await serve({ query: fail, transaction: fail }, log);
+  const { call, close } = await serve(
+    { saveApplication: fail, saveEvents: fail, publishedVideos: fail },
+    log,
+  );
   try {
     const res = await call("POST", "/api/applications", { body: sample });
     expect(res.status).toBe(500);
@@ -234,28 +238,70 @@ test("unexpected failures return a reference without logging personal data", asy
   }
 });
 
-test("the public role cannot read or change records directly", async () => {
+test("repeated form events for one request are skipped, not rejected", async () => {
   const db = new PGlite();
   await migrate(db);
-  const asPublic = (sql: string) =>
+  const store = sqlStore(db);
+  const base = {
+    event_name: "form_submit",
+    visitor_id: crypto.randomUUID(),
+    session_id: crypto.randomUUID(),
+    request_id: crypto.randomUUID(),
+  };
+  const first = { ...base, event_id: crypto.randomUUID() };
+  expect(await store.saveEvents([first])).toBe(1);
+  expect(await store.saveEvents([first])).toBe(0);
+  expect(
+    await store.saveEvents([
+      { ...base, event_id: crypto.randomUUID() },
+      {
+        event_id: crypto.randomUUID(),
+        event_name: "page_view",
+        visitor_id: base.visitor_id,
+        session_id: base.session_id,
+        page: "/",
+      },
+    ]),
+  ).toBe(1);
+  await db.close();
+}, 30000);
+
+test("gateway roles reach only what each caller needs", async () => {
+  const db = new PGlite();
+  await migrate(db);
+  const as = (role: string, sql: string) =>
     db.transaction(async (t) => {
-      await t.query("SET LOCAL ROLE seechina_public");
+      await t.query(`SET LOCAL ROLE ${role}`);
       return t.query(sql);
     });
+  // service_role is the public HTTP function's API Key.
   for (const sql of [
-    "SELECT * FROM seechina.applications",
-    "INSERT INTO seechina.applications(request_id,form,privacy_version) VALUES(gen_random_uuid(),'{}','demo')",
-    "SELECT * FROM seechina.videos",
-    "SELECT * FROM seechina.events",
-    "UPDATE seechina.events SET page='/'",
-    "DELETE FROM seechina.events",
-    "SELECT * FROM seechina.staff_roles",
-    "SELECT * FROM seechina.audit_logs",
+    "SELECT * FROM events",
+    "UPDATE events SET page='/'",
+    "DELETE FROM events",
+    "UPDATE applications SET status='archived'",
+    "DELETE FROM applications",
+    "SELECT * FROM videos",
+    "SELECT * FROM staff_roles",
+    "SELECT * FROM audit_logs",
   ])
-    await expect(asPublic(sql), sql).rejects.toThrow(/permission denied/);
-  expect((await asPublic("SELECT * FROM seechina.public_videos")).rows).toEqual(
-    [],
-  );
+    await expect(as("service_role", sql), sql).rejects.toThrow(
+      /permission denied/,
+    );
+  expect(
+    (await as("service_role", "SELECT * FROM published_videos")).rows,
+  ).toEqual([]);
+  // anon is the browser-safe Publishable Key.
+  for (const sql of [
+    "SELECT * FROM applications",
+    "INSERT INTO applications(request_id,form,privacy_version) VALUES(gen_random_uuid(),'{}','demo')",
+    "SELECT * FROM published_videos",
+    "SELECT * FROM videos",
+    "INSERT INTO events(event_id,event_name,visitor_id,session_id) VALUES(gen_random_uuid(),'page_view',gen_random_uuid(),gen_random_uuid())",
+    "SELECT * FROM staff_roles",
+    "SELECT * FROM audit_logs",
+  ])
+    await expect(as("anon", sql), sql).rejects.toThrow(/permission denied/);
   await db.close();
 }, 30000);
 
@@ -279,36 +325,48 @@ test("local migration runner upgrades older stores and is idempotent", async () 
     ).rows.map((r) => r.name),
   ).toEqual([
     "20261216171000_seechina_core.sql",
-    "20261216200000_public_access.sql",
-    "20261217031500_admin_read_access.sql",
+    "20261217060000_gateway_access.sql",
   ]);
   expect(
-    (await db.query("SELECT 1 FROM pg_roles WHERE rolname='seechina_public'"))
+    (await db.query("SELECT 1 FROM pg_namespace WHERE nspname='seechina'"))
       .rows,
-  ).toHaveLength(1);
+  ).toHaveLength(0);
+  await db.close();
+}, 30000);
+
+test("stores built from removed migrations ask for a reset", async () => {
+  const db = new PGlite();
+  await migrate(db);
+  await db.query("INSERT INTO public.local_migrations(name) VALUES($1)", [
+    "20261216200000_public_access.sql",
+  ]);
+  await expect(migrate(db)).rejects.toThrow(/delete \.seechina-local/);
   await db.close();
 }, 30000);
 
 test("server config names missing variables without echoing values", () => {
-  const secret = "postgres://user:s3cret@db.invalid/seechina";
+  const secret = "s3cret-api-key";
   expect(() => serverConfig({})).toThrow(
-    "DATABASE_URL, ALLOWED_ORIGINS, PRIVACY_VERSION",
+    "CLOUDBASE_ENV_ID, CLOUDBASE_APIKEY, ALLOWED_ORIGINS, PRIVACY_VERSION",
   );
   expect(() =>
     serverConfig({
-      DATABASE_URL: secret,
+      CLOUDBASE_ENV_ID: "env-test",
+      CLOUDBASE_APIKEY: secret,
       ALLOWED_ORIGINS: "http://insecure.example",
       PRIVACY_VERSION: "v1",
     }),
   ).toThrow(/^Missing or invalid server config: ALLOWED_ORIGINS$/);
   expect(
     serverConfig({
-      DATABASE_URL: secret,
+      CLOUDBASE_ENV_ID: "env-test",
+      CLOUDBASE_APIKEY: secret,
       ALLOWED_ORIGINS: `${origin}, https://www.seechina.example`,
       PRIVACY_VERSION: "v1",
     }),
   ).toEqual({
-    databaseUrl: secret,
+    envId: "env-test",
+    apiKey: secret,
     origins: [origin, "https://www.seechina.example"],
     privacyVersion: "v1",
     port: 9000,
