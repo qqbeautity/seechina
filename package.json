@@ -9,6 +9,7 @@
     "lint": "eslint src cloudbase tests local",
     "local": "tsx local/start.ts",
     "dev:apply": "vite --mode integration --host 127.0.0.1 --port 3200 --strictPort",
+    "admin": "vite --mode admin --host 127.0.0.1 --port 3300 --strictPort",
     "test": "vitest run src local",
     "test:e2e": "playwright test"
   },

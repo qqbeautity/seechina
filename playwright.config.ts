@@ -14,5 +14,10 @@ export default defineConfig({
         "vite --mode integration --host 127.0.0.1 --port 3201 --strictPort",
       url: "http://127.0.0.1:3201",
     },
+    {
+      command: "vite --mode admin --host 127.0.0.1 --port 3301 --strictPort",
+      url: "http://127.0.0.1:3301",
+      env: { VITE_CLOUDBASE_ENV_ID: "env-e2e" },
+    },
   ],
 });

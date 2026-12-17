@@ -1,19 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { submit } from "./applications.js";
+import { invalid, paging, type Reply } from "./reply.js";
 import type { Store } from "./store.js";
 import { batch, tracking } from "../../src/events.js";
-
-export type Reply = { status: number; body: unknown };
-
-export const paging = z.strictObject({
-  page: z.coerce.number().int().min(1).max(100000).default(1),
-  size: z.coerce.number().int().min(1).max(100).default(20),
-});
-const invalid = (e: z.ZodError): Reply => ({
-  status: 422,
-  body: { fields: e.issues.map((i) => i.path.join(".")) },
-});
 
 export async function submitApplication(
   store: Store,

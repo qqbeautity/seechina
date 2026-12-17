@@ -13,7 +13,8 @@ function Apply(){
   }>校验虚构申请</button><p role="status">{result}</p></>
 }
 const TestApply=lazy(()=>import('./TestApply.js'))
-createRoot(document.getElementById('root')!).render(import.meta.env.MODE==='integration'?<Suspense fallback="Loading…"><TestApply/></Suspense>:<BrowserRouter>
+const Console=lazy(()=>import('./admin/App.js'))
+createRoot(document.getElementById('root')!).render(import.meta.env.MODE==='integration'?<Suspense fallback="Loading…"><TestApply/></Suspense>:import.meta.env.MODE==='admin'?<Suspense fallback="加载中"><Console/></Suspense>:<BrowserRouter>
   <main className="mx-auto max-w-xl space-y-6 p-8">
     <h1 className="text-2xl font-bold">SeeChina · 演示，不保存报名</h1>
     <nav className="flex gap-6 text-blue-800 underline">

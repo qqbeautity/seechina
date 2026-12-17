@@ -4,7 +4,9 @@ import { defineConfig } from "vite";
 
 export default defineConfig(({ mode, command }) => {
   const integration = mode === "integration" && command === "serve";
-  if (!integration && !["demo", "test"].includes(mode))
+  // Talks to the CloudBase test environment; not a deployable build yet.
+  const admin = mode === "admin" && command === "serve";
+  if (!integration && !admin && !["demo", "test"].includes(mode))
     throw Error("Cloud deployment not configured");
   return {
     server: {

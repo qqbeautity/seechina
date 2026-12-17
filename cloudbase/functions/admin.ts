@@ -1,10 +1,11 @@
 import { z } from "zod";
 import { canReadApplications } from "./applications.js";
-import { paging, type Reply } from "./public.js";
+import { invalid, paging, type Reply } from "./reply.js";
 import { GatewayError } from "./rest.js";
 import type { AdminStore, ApplicationRow } from "./store.js";
 
-// Must come from server-side session verification, never from request input.
+// Never take this from request input. In the browser it mirrors the signed-in
+// session; the database still checks the store's own credential.
 export type Identity =
   | { kind: "anonymous" }
   | { kind: "expired" }
@@ -14,10 +15,6 @@ const listQuery = paging.extend({
   from: z.iso.date().default("2000-01-01"),
   until: z.iso.date().default("2100-01-01"),
   status: z.enum(["pending", "contacted", "archived"]).optional(),
-});
-const invalid = (e: z.ZodError): Reply => ({
-  status: 422,
-  body: { fields: e.issues.map((i) => i.path.join(".")) },
 });
 // Shanghai has no daylight saving time.
 const shanghaiMidnight = (date: string) => `${date}T00:00:00+08:00`;

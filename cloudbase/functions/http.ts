@@ -1,11 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
-import {
-  listVideos,
-  recordEvents,
-  submitApplication,
-  type Reply,
-} from "./public.js";
+import { listVideos, recordEvents, submitApplication } from "./public.js";
+import type { Reply } from "./reply.js";
 import type { Store } from "./store.js";
 import type { ServerConfig } from "./config.js";
 
