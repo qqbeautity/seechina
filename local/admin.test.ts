@@ -2,8 +2,9 @@ import { afterAll, beforeAll, describe, expect, test } from "vitest";
 import { randomUUID as uuid } from "node:crypto";
 import { PGlite } from "@electric-sql/pglite";
 import { migrate } from "./migrate.js";
-import { sqlAdminStore } from "./store.js";
+import { sqlAdminStore, sqlStore } from "./store.js";
 import {
+  analyticsReport,
   attachVideoFile,
   createVideo,
   getApplication,
@@ -39,7 +40,7 @@ beforeAll(async () => {
   await db.exec(`INSERT INTO staff_roles VALUES
 ('reader','applications.read',true),('editor','videos.manage',true),('disabled','applications.read',false),
 ('manager','applications.read',true),('manager','applications.manage',true),('manage-only','applications.manage',true),
-('disabled-editor','videos.manage',false)`);
+('disabled-editor','videos.manage',false),('analyst','analytics.read',true),('disabled-analyst','analytics.read',false)`);
   await db.query(
     `INSERT INTO applications(id,request_id,form,privacy_version,status,submitted_at) VALUES
 ($1,gen_random_uuid(),$3,'demo','pending','2026-12-01T02:00:00Z'),
@@ -604,5 +605,176 @@ describe("the database itself limits video managers", () => {
     ).rows.map((r) => String(r.action));
     expect(actions.length).toBeGreaterThan(0);
     expect(actions.every((a) => a.startsWith("video."))).toBe(true);
+  });
+});
+
+describe("analytics report", () => {
+  const analyst = user("analyst");
+  const report = (query: object, identity: Identity = analyst) =>
+    analyticsReport(connect, identity, query);
+  const range = { from: "2026-12-01", until: "2026-12-03" };
+
+  // The fixed acceptance sample: one consenting visitor views twice, plays
+  // twice and finishes once, clicks Join Us, opens the form and submits once,
+  // retrying the same request after a timeout. A second applicant declined
+  // analytics, so only the two stored applications show them.
+  beforeAll(async () => {
+    const video = (
+      await db.query<{ id: string }>(
+        "INSERT INTO videos(title,author,status) VALUES('Stats','A','deleted') RETURNING id",
+      )
+    ).rows[0].id;
+    const visitor = { visitor_id: uuid(), session_id: uuid() };
+    const at = { ...visitor, occurred_at: "2026-12-02T03:00:00Z" };
+    const play = uuid();
+    const request_id = uuid();
+    const store = sqlStore(db);
+    await store.saveEvents(
+      [
+        { event_name: "page_view" },
+        { event_name: "page_view" },
+        { event_name: "video_start", video_id: video, play_id: play },
+        {
+          event_name: "video_watch",
+          video_id: video,
+          play_id: play,
+          watched_seconds: 12.5,
+        },
+        { event_name: "video_complete", video_id: video, play_id: play },
+        { event_name: "video_start", video_id: video, play_id: uuid() },
+        { event_name: "join_click", entry: "hero" },
+        { event_name: "form_open" },
+        { event_name: "form_submit", request_id },
+        { event_name: "form_success", request_id },
+      ].map((e) => ({ ...at, ...e, event_id: uuid() })),
+    );
+    await store.saveEvents([
+      { ...at, event_id: uuid(), event_name: "form_submit", request_id },
+    ]);
+    // 00:30 on 3 December in Shanghai, so outside the range above.
+    await store.saveEvents([
+      {
+        visitor_id: uuid(),
+        session_id: uuid(),
+        occurred_at: "2026-12-02T16:30:00Z",
+        event_id: uuid(),
+        event_name: "page_view",
+      },
+    ]);
+  });
+
+  test("only enabled analytics readers get in", async () => {
+    for (const [identity, status] of [
+      [{ kind: "anonymous" }, 401],
+      [user("analyst", Date.now() - 1), 401],
+      [user("disabled-analyst"), 403],
+      [user("reader"), 403],
+      [user("editor"), 403],
+      [user("visitor"), 403],
+    ] as [Identity, number][])
+      expect((await report(range, identity)).status).toBe(status);
+  });
+
+  test("matches the acceptance sample, with every applicant counted apart", async () => {
+    const reply = await report(range);
+    expect(reply.status).toBe(200);
+    expect(reply.body).toEqual({
+      applications: 2,
+      pv: 2,
+      uv: 1,
+      impressions: 0,
+      starts: 2,
+      completed: 1,
+      completion_rate: 0.5,
+      seconds: 12.5,
+      clicks: 1,
+      nav: 0,
+      hero: 1,
+      footer: 0,
+      opens: 1,
+      submits: 1,
+      successes: 1,
+      success_rate: 1,
+      days: [
+        {
+          day: "2026-12-01",
+          pv: 0,
+          uv: 0,
+          starts: 0,
+          clicks: 0,
+          submits: 0,
+          applications: 1,
+        },
+        {
+          day: "2026-12-02",
+          pv: 2,
+          uv: 1,
+          starts: 2,
+          clicks: 1,
+          submits: 1,
+          applications: 1,
+        },
+      ],
+    });
+  });
+
+  test("days follow Shanghai midnight and empty ranges have no rates", async () => {
+    expect(
+      (await report({ from: "2026-12-03", until: "2026-12-04" })).body,
+    ).toMatchObject({
+      pv: 1,
+      uv: 1,
+      applications: 0,
+      completion_rate: null,
+      success_rate: null,
+      days: [{ day: "2026-12-03", pv: 1 }],
+    });
+    expect(
+      (await report({ from: "2025-01-01", until: "2025-01-02" })).body,
+    ).toMatchObject({ pv: 0, applications: 0, days: [{ pv: 0 }] });
+  });
+
+  test("rejects missing, reversed, too long or unknown ranges", async () => {
+    for (const query of [
+      {},
+      { from: "2026-12-01" },
+      { from: "2026-12-03", until: "2026-12-03" },
+      { from: "2026-12-03", until: "2026-12-01" },
+      { from: "2025-01-01", until: "2026-01-03" },
+      { from: "12/01", until: "2026-12-03" },
+      { ...range, video: "x" },
+    ])
+      expect((await report(query)).status, JSON.stringify(query)).toBe(422);
+    expect(
+      (await report({ from: "2025-01-01", until: "2026-01-02" })).status,
+    ).toBe(200);
+  });
+
+  test("the database gives out totals only, and only to analytics readers", async () => {
+    const call = "SELECT analytics_report('2026-12-01','2026-12-03') AS r";
+    expect((await run("authenticated", "analyst", call)).rows).toHaveLength(1);
+    for (const uid of ["reader", "disabled-analyst", "visitor"])
+      await expect(run("authenticated", uid, call), uid).rejects.toThrow(
+        /analytics.read required/,
+      );
+    await expect(
+      run(
+        "authenticated",
+        "analyst",
+        "SELECT analytics_report('2025-01-01','2026-12-03')",
+      ),
+    ).rejects.toThrow(/invalid range/);
+    for (const role of ["anon", "service_role"])
+      await expect(run(role, undefined, call), role).rejects.toThrow(
+        /permission denied/,
+      );
+    for (const sql of ["SELECT * FROM events", "SELECT count(*) FROM events"])
+      await expect(run("authenticated", "analyst", sql), sql).rejects.toThrow(
+        /permission denied/,
+      );
+    expect(
+      (await run("authenticated", "analyst", "SELECT * FROM applications"))
+        .rows,
+    ).toEqual([]);
   });
 });

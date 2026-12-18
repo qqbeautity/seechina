@@ -362,3 +362,28 @@ test("the public video list signs only the files of the rows it returns", async 
     }),
   ]);
 });
+
+test("the analytics report is one call with the operator's own token", async () => {
+  const body = { applications: 0, pv: 0, days: [] };
+  const { f, sent } = gateway({ status: 200, body });
+  expect(
+    await restAdminStore("env-test", "operator-token", f).analytics(
+      "2026-12-01T00:00:00+08:00",
+      "2026-12-08T00:00:00+08:00",
+    ),
+  ).toEqual(body);
+  expect(sent).toEqual([
+    {
+      url: base + "rpc/analytics_report",
+      method: "POST",
+      headers: expect.objectContaining({
+        Authorization: "Bearer operator-token",
+        "Content-Type": "application/json",
+      }),
+      body: {
+        from_at: "2026-12-01T00:00:00+08:00",
+        until_at: "2026-12-08T00:00:00+08:00",
+      },
+    },
+  ]);
+});

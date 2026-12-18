@@ -53,6 +53,45 @@ type Video = {
   status: string;
 };
 
+// The fixed acceptance sample on the first day of the range; ranges starting
+// in 2020 have no data.
+function sampleReport(from_at: string, until_at: string) {
+  const days: string[] = [];
+  for (
+    let d = new Date(from_at.slice(0, 10) + "T00:00:00Z");
+    d.toISOString().slice(0, 10) < until_at.slice(0, 10);
+    d.setUTCDate(d.getUTCDate() + 1)
+  )
+    days.push(d.toISOString().slice(0, 10));
+  const empty = from_at.startsWith("2020");
+  const n = (value: number) => (empty ? 0 : value);
+  return {
+    applications: n(2),
+    pv: n(2),
+    uv: n(1),
+    impressions: n(3),
+    starts: n(2),
+    completed: n(1),
+    seconds: n(95),
+    clicks: n(1),
+    nav: 0,
+    hero: n(1),
+    footer: 0,
+    opens: n(1),
+    submits: n(1),
+    successes: n(1),
+    days: days.map((day, i) => ({
+      day,
+      pv: i ? 0 : n(2),
+      uv: i ? 0 : n(1),
+      starts: i ? 0 : n(2),
+      clicks: i ? 0 : n(1),
+      submits: i ? 0 : n(1),
+      applications: i ? 0 : n(2),
+    })),
+  };
+}
+
 async function gateway(page: Page, roles: string[], tokenValid = true) {
   const rows = structuredClone(applications);
   const videos: Video[] = [];
@@ -88,6 +127,7 @@ async function gateway(page: Page, roles: string[], tokenValid = true) {
     rows.find((r) => r.id === id)!.status = status;
     record(id, "999888777", status);
   };
+  const reports: { from_at: string; until_at: string }[] = [];
   const calls: string[] = [];
   const hosts = new Set<string>();
   page.on("request", (r) => hosts.add(new URL(r.url()).host));
@@ -194,6 +234,13 @@ async function gateway(page: Page, roles: string[], tokenValid = true) {
       objects.set(name, req.headers()["x-upsert"]);
       return json(200, { Key: `media/${name}` });
     }
+    if (url.pathname === "/v1/rdb/rest/rpc/analytics_report") {
+      if (!roles.includes("analytics.read"))
+        return json(403, { code: "DATABASE_42501" });
+      const asked = req.postDataJSON();
+      reports.push(asked);
+      return json(200, sampleReport(asked.from_at, asked.until_at));
+    }
     if (url.pathname === "/v1/rdb/rest/audit_logs")
       return json(
         200,
@@ -203,7 +250,14 @@ async function gateway(page: Page, roles: string[], tokenValid = true) {
       );
     return json(404, {});
   });
-  return { calls, hosts, changeElsewhere, editVideoElsewhere, objects };
+  return {
+    calls,
+    hosts,
+    changeElsewhere,
+    editVideoElsewhere,
+    objects,
+    reports,
+  };
 }
 
 async function signIn(page: Page, password = "right-pass") {
@@ -407,4 +461,74 @@ test("staff without the video role are told so", async ({ page }) => {
     "这个账号还没有管理视频的权限，请联系管理员开通。",
   );
   await expect(page.getByRole("button", { name: "新建草稿" })).toHaveCount(0);
+});
+
+const shanghaiToday = () =>
+  new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Shanghai" }).format(
+    new Date(),
+  );
+const shiftDay = (date: string, days: number) => {
+  const d = new Date(date + "T00:00:00Z");
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+};
+
+test("analysts see the last 7 days, totals apart from the consenting sample", async ({
+  page,
+}) => {
+  const { reports } = await gateway(page, ["analytics.read"]);
+  await page.goto(origin + "/admin/analytics");
+  await signIn(page);
+  await expect(page.getByRole("heading", { name: "数据看板" })).toBeVisible();
+  const today = shanghaiToday();
+  await expect(page.getByLabel("开始日期")).toHaveValue(shiftDay(today, -6));
+  await expect(page.getByLabel("结束日期")).toHaveValue(today);
+  await expect
+    .poll(() => reports[0])
+    .toEqual({
+      from_at: shiftDay(today, -6) + "T00:00:00+08:00",
+      until_at: shiftDay(today, 1) + "T00:00:00+08:00",
+    });
+  const tile = (name: string) => page.getByRole("group", { name });
+  await expect(tile("报名数")).toContainText("2");
+  await expect(tile("访问次数")).toContainText("2");
+  await expect(tile("访客数")).toContainText("1");
+  await expect(tile("完播率")).toContainText("50%");
+  await expect(tile("观看时长")).toContainText("1 分 35 秒");
+  await expect(tile("Join Us 点击")).toContainText("首屏 1");
+  await expect(tile("提交成功率")).toContainText("100%");
+  await expect(page.getByRole("row")).toHaveCount(8);
+
+  await page.getByLabel("开始日期").fill("2020-01-01");
+  await page.getByLabel("结束日期").fill("2020-01-02");
+  await page.getByRole("button", { name: "查询" }).click();
+  await expect(page.getByText("这段时间还没有数据")).toBeVisible();
+  await expect(page).toHaveURL(/from=2020-01-01&to=2020-01-02/);
+  expect(reports.at(-1)).toEqual({
+    from_at: "2020-01-01T00:00:00+08:00",
+    until_at: "2020-01-03T00:00:00+08:00",
+  });
+
+  const before = reports.length;
+  await page.getByLabel("开始日期").fill("2020-01-05");
+  await page.getByRole("button", { name: "查询" }).click();
+  await expect(page.getByRole("alert")).toHaveText(
+    "日期范围不正确：结束日期不能早于开始日期，最长可查 366 天。",
+  );
+  expect(reports).toHaveLength(before);
+
+  await page.getByRole("button", { name: "近 30 天" }).click();
+  await expect(page.getByLabel("开始日期")).toHaveValue(shiftDay(today, -29));
+  await expect(page.getByRole("row")).toHaveCount(31);
+});
+
+test("staff without the analytics role are told so", async ({ page }) => {
+  const { reports } = await gateway(page, ["applications.read"]);
+  await page.goto(origin + "/admin/applications");
+  await signIn(page);
+  await page.getByRole("link", { name: "数据", exact: true }).click();
+  await expect(page.getByRole("alert")).toHaveText(
+    "这个账号还没有查看数据的权限，请联系管理员开通。",
+  );
+  expect(reports).toEqual([]);
 });

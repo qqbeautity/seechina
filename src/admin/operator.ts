@@ -1,4 +1,5 @@
 import {
+  analyticsReport,
   attachVideoFile,
   createVideo,
   getApplication,
@@ -39,6 +40,8 @@ export type OperatorApi = {
     kind: FileKind,
     file: Blob,
   ): Promise<Reply>;
+  // `until` is exclusive.
+  analytics(from: string, until: string): Promise<Reply>;
 };
 
 // Calls the gateway with the operator's own token, so RLS decides what comes back.
@@ -84,6 +87,10 @@ export function operatorApi(
     attachFile: (id, version, kind, file) =>
       run((connect, identity) =>
         attachVideoFile(connect, identity, id, { kind, version }, file),
+      ),
+    analytics: (from, until) =>
+      run((connect, identity) =>
+        analyticsReport(connect, identity, { from, until }),
       ),
   };
 }

@@ -4,6 +4,7 @@ import { PGlite } from "@electric-sql/pglite";
 import { z } from "zod";
 import { canReadApplications } from "../cloudbase/functions/applications.js";
 import {
+  analyticsReport,
   getApplication,
   listApplications,
   updateApplicationStatus,
@@ -14,7 +15,6 @@ import {
   recordEvents,
   submitApplication,
 } from "../cloudbase/functions/public.js";
-import { events } from "./events.js";
 import { videos } from "./videos.js";
 import { migrate } from "./migrate.js";
 import { sqlAdminStore, sqlStore } from "./store.js";
@@ -23,11 +23,6 @@ export const paging = {
   page: z.coerce.number().int().min(1).max(100000).default(1),
   size: z.coerce.number().int().min(1).max(100).default(20),
 };
-export const dates = {
-  from: z.iso.date().default("2000-01-01"),
-  until: z.iso.date().default("2100-01-01"),
-};
-export const windowSQL = `>= $1::date::timestamp AT TIME ZONE 'Asia/Shanghai'`;
 // Simulates server-side session verification; never deploy.
 function localIdentity(user: unknown): Identity {
   if (typeof user !== "string") return { kind: "anonymous" };
@@ -65,8 +60,9 @@ ON CONFLICT DO NOTHING`);
     if (!req.routeOptions.url?.startsWith("/api/admin/")) return;
     // Shared with the cloud function, which authorizes these itself.
     if (
-      ["GET", "PATCH"].includes(req.method) &&
-      req.routeOptions.url.startsWith("/api/admin/applications")
+      (["GET", "PATCH"].includes(req.method) &&
+        req.routeOptions.url.startsWith("/api/admin/applications")) ||
+      req.routeOptions.url === "/api/admin/analytics"
     )
       return;
     const user = req.headers["x-local-user"];
@@ -87,9 +83,7 @@ ON CONFLICT DO NOTHING`);
             roles,
           }) &&
           (req.method === "GET" || roles.includes("applications.manage"))
-        : section === "videos"
-          ? roles.includes("videos.manage")
-          : section === "analytics" && roles.includes("analytics.read");
+        : section === "videos" && roles.includes("videos.manage");
     if (!allowed) return res.code(403).send();
   });
   app.post(
@@ -132,7 +126,11 @@ ON CONFLICT DO NOTHING`);
     );
     return res.code(result.status).send(result.body);
   });
+  app.get("/api/admin/analytics", async (req, res) => {
+    const identity = localIdentity(req.headers["x-local-user"]);
+    const result = await analyticsReport(operator, identity, req.query);
+    return res.code(result.status).send(result.body);
+  });
   videos(app, db);
-  events(app, db);
   return app;
 }

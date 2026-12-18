@@ -7,6 +7,7 @@ import {
   type AdminStore,
   type ApplicationRow,
   type HistoryRow,
+  type Report,
   type Row,
   type Store,
   type Stored,
@@ -243,6 +244,16 @@ WHERE id=$1 AND version=$2 AND status<>'deleted' RETURNING ${managedVideoColumns
       return found.rows.length
         ? `/local-media/${encodeURIComponent(name)}`
         : undefined;
+    },
+    async analytics(from, until) {
+      return (
+        await run((t) =>
+          t.query<{ report: Report }>(
+            "SELECT analytics_report($1,$2) AS report",
+            [from, until],
+          ),
+        )
+      ).rows[0].report;
     },
   };
 }

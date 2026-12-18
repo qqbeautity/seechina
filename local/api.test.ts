@@ -11,10 +11,15 @@ test("local recruitment, publishing and consent funnel", async () => {
     const admin = "/api/admin/applications",
       apply = "/api/applications",
       videos = "/api/admin/videos";
+    // Shanghai dates around now, so the events below fall inside.
+    const day = (offset: number) =>
+      new Date(Date.now() + 8 * 3600_000 + offset * 86_400_000)
+        .toISOString()
+        .slice(0, 10);
     const report = async () =>
       (
         await app.inject({
-          url: "/api/admin/analytics",
+          url: `/api/admin/analytics?from=${day(-1)}&until=${day(1)}`,
           headers: user("analyst"),
         })
       ).json();

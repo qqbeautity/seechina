@@ -16,6 +16,13 @@ export const when = (value: unknown) => {
 };
 export const text = (value: unknown) =>
   typeof value === "string" && value ? value : "—";
+// Date pickers give an inclusive end date; the API takes an exclusive one.
+export function nextDay(date: string) {
+  const d = new Date(`${date}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return date;
+  d.setUTCDate(d.getUTCDate() + 1);
+  return d.toISOString().slice(0, 10);
+}
 export function httpsLink(value: string) {
   try {
     return new URL(value).protocol === "https:" ? value : undefined;

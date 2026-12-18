@@ -5,6 +5,7 @@ import { GatewayError } from "./rest.js";
 import type {
   AdminStore,
   ApplicationRow,
+  Report,
   VideoChanges,
   VideoRow,
 } from "./store.js";
@@ -87,6 +88,11 @@ const fileTypes: Record<
     },
   ],
 };
+// `until` is exclusive, like the application list.
+const reportQuery = z.strictObject({ from: z.iso.date(), until: z.iso.date() });
+export const maxReportDays = 366;
+const DAY_MS = 86_400_000;
+const rate = (part: number, whole: number) => (whole ? part / whole : null);
 // Shanghai has no daylight saving time.
 const shanghaiMidnight = (date: string) => `${date}T00:00:00+08:00`;
 
@@ -132,6 +138,10 @@ const canManageVideos = (staff: Staff) =>
   staff.enabled &&
   staff.expiresAtMs > Date.now() &&
   staff.roles.includes("videos.manage");
+const canReadAnalytics = (staff: Staff) =>
+  staff.enabled &&
+  staff.expiresAtMs > Date.now() &&
+  staff.roles.includes("analytics.read");
 const conflict = ({ version, status }: VideoRow): Reply => ({
   status: 409,
   body: { error: "conflict", version, status },
@@ -331,5 +341,33 @@ export function attachVideoFile(
       throw err;
     }
     return saveVideo(store, target.data, version, { [`${kind}_path`]: name });
+  });
+}
+
+// Rates are left out (null) when nothing was started or submitted.
+export function analyticsReport(
+  connect: (userId: string) => AdminStore,
+  identity: Identity,
+  query: unknown,
+): Promise<Reply> {
+  return asStaff(connect, identity, canReadAnalytics, async (store) => {
+    const parsed = reportQuery.safeParse(query);
+    if (!parsed.success) return invalid(parsed.error);
+    const { from, until } = parsed.data;
+    const days = (Date.parse(until) - Date.parse(from)) / DAY_MS;
+    if (!(days >= 1 && days <= maxReportDays))
+      return { status: 422, body: { fields: ["until"] } };
+    const report: Report = await store.analytics(
+      shanghaiMidnight(from),
+      shanghaiMidnight(until),
+    );
+    return {
+      status: 200,
+      body: {
+        ...report,
+        completion_rate: rate(report.completed, report.starts),
+        success_rate: rate(report.successes, report.submits),
+      },
+    };
   });
 }

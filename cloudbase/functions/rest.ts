@@ -7,6 +7,7 @@ import {
   type AdminStore,
   type ApplicationRow,
   type HistoryRow,
+  type Report,
   type Row,
   type Store,
   type Stored,
@@ -291,6 +292,12 @@ export function restAdminStore(
       }
       const url = signed?.fullSignedURL ?? signed?.signedURL;
       return url ? fullUrl(envId, url) : undefined;
+    },
+    async analytics(from, until) {
+      return (await call("rpc/analytics_report", {
+        method: "POST",
+        body: { from_at: from, until_at: until },
+      })) as Report;
     },
   };
 }

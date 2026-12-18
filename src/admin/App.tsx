@@ -13,7 +13,16 @@ import {
 import { z } from "zod";
 import { operatorApi, type ListQuery, type OperatorApi } from "./operator.js";
 import { adminEnvId, cloudAuth, type Auth, type SignIn } from "./session.js";
-import { httpsLink, Outcome, Pager, text, useReply, when } from "./shared.js";
+import { Analytics } from "./Analytics.js";
+import {
+  httpsLink,
+  nextDay,
+  Outcome,
+  Pager,
+  text,
+  useReply,
+  when,
+} from "./shared.js";
 import { VideoDetail, VideoList } from "./Videos.js";
 
 const PAGE_SIZE = 20;
@@ -29,13 +38,6 @@ const signInErrors: Record<Exclude<SignIn, "ok">, string> = {
   unavailable: "登录服务暂时不可用，请稍后再试",
 };
 const status = (value: unknown) => statuses[String(value)] ?? String(value);
-// The form picks an inclusive end date; the API takes an exclusive one.
-function nextDay(date: string) {
-  const d = new Date(`${date}T00:00:00Z`);
-  if (Number.isNaN(d.getTime())) return date;
-  d.setUTCDate(d.getUTCDate() + 1);
-  return d.toISOString().slice(0, 10);
-}
 
 export default function AdminApp() {
   const [{ auth, api }] = useState(() => {
@@ -81,6 +83,7 @@ function Console({ auth, api }: { auth: Auth; api: OperatorApi }) {
               {[
                 ["/admin/applications", "报名"],
                 ["/admin/videos", "视频"],
+                ["/admin/analytics", "数据"],
               ].map(([to, label]) => (
                 <NavLink
                   key={to}
@@ -133,6 +136,10 @@ function Console({ auth, api }: { auth: Auth; api: OperatorApi }) {
                   onExpired={expired}
                 />
               }
+            />
+            <Route
+              path="/admin/analytics"
+              element={<Analytics api={api} onExpired={expired} />}
             />
             <Route
               path="*"

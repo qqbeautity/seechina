@@ -39,6 +39,35 @@ export type VideoChanges = Partial<
   >
 >;
 
+export type DailyCounts = {
+  day: string;
+  pv: number;
+  uv: number;
+  starts: number;
+  clicks: number;
+  submits: number;
+  applications: number;
+};
+// Totals for one date range. Only `applications` covers every applicant; the
+// rest count visitors who allowed analytics.
+export type Report = {
+  applications: number;
+  pv: number;
+  uv: number;
+  impressions: number;
+  starts: number;
+  completed: number;
+  seconds: number;
+  clicks: number;
+  nav: number;
+  hero: number;
+  footer: number;
+  opens: number;
+  submits: number;
+  successes: number;
+  days: DailyCounts[];
+};
+
 // Backend access for the public HTTP function (service_role).
 export type Store = {
   // Inserts a new application or returns the one already stored for request_id.
@@ -89,6 +118,8 @@ export type AdminStore = {
   upload(name: string, file: Blob): Promise<void>;
   // A short-lived link to a media object, or undefined if it is missing.
   previewUrl(name: string): Promise<string | undefined>;
+  // from/until are timestamps; until is exclusive.
+  analytics(from: string, until: string): Promise<Report>;
 };
 
 export const videoColumns =
